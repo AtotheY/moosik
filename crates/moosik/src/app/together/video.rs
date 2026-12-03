@@ -5,7 +5,7 @@ use super::{Song, client};
 use moosik_resolve::VideoId;
 use url::Url;
 
-pub(super) fn from_link(raw: &str) -> Option<VideoId> {
+pub(crate) fn from_link(raw: &str) -> Option<VideoId> {
     let raw = raw.trim();
     let url = Url::parse(raw)
         .or_else(|_| Url::parse(&format!("https://{raw}")))
@@ -59,7 +59,7 @@ impl Song {
     }
 }
 
-pub(super) async fn lookup(id: VideoId) -> Song {
+pub(crate) async fn lookup(id: VideoId) -> Song {
     let title = async {
         #[derive(serde::Deserialize)]
         struct Info {

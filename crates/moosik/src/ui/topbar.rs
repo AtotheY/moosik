@@ -290,10 +290,19 @@ pub(crate) fn search_box(
         .font(theme::regular(13.0));
     let field_response = field_ui.add(field);
     if field_response.changed() {
-        // Typing refetches autocomplete only; the search waits for a submit. The cursor resets
-        // so a stale arrow selection cannot attach to new text.
         out.typed = true;
         *state.cursor = None;
+        // Pasting a complete video link opens its result immediately.
+        if ui.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Paste(_)))
+        }) && crate::app::youtube_link::from_link(state.query).is_some()
+        {
+            out.submit = true;
+            out.clear_suggestions = true;
+            return out;
+        }
     }
     if field_response.changed() || field_response.gained_focus() {
         *state.dismissed = false;
@@ -1048,6 +1057,21 @@ mod search_box_tests {
 
         fn rows(&self) -> usize {
             self.last.rows.len()
+        }
+    }
+
+    #[test]
+    fn pasting_a_video_link_submits_it_while_plain_text_waits_for_enter() {
+        for (text, submit) in [
+            ("https://youtu.be/dQw4w9WgXcQ?t=30", true),
+            ("never gonna give you up", false),
+            ("https://example.com/watch?v=dQw4w9WgXcQ", false),
+        ] {
+            let mut h = Harness::new(&["previous search"]);
+            h.focus();
+            h.pass(vec![Event::Paste(text.to_owned())]);
+            assert_eq!(h.last.submit, submit, "{text}");
+            assert_eq!(h.query, text);
         }
     }
 

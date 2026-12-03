@@ -2,7 +2,7 @@
 use super::*;
 mod session;
 mod sync;
-mod video;
+pub(crate) mod video;
 use serde::{Deserialize, Serialize};
 pub(crate) use session::Member;
 use session::{Outbox, Snapshot};
@@ -84,7 +84,6 @@ struct Session {
 #[derive(Default)]
 struct Watch {
     guest_paused: bool,
-    lookup: Option<Receiver<Song>>,
     sync: sync::Sync,
     buffering_since: Option<Instant>,
 }
@@ -402,33 +401,6 @@ impl App {
             .session
             .as_ref()
             .is_some_and(|s| s.publish.is_none() && s.watch.guest_paused)
-    }
-
-    pub(crate) fn queue_video_link(&mut self, raw: &str) -> bool {
-        let Some(id) = video::from_link(raw) else {
-            self.toast("Paste a YouTube video link");
-            return false;
-        };
-        let Some(session) = self
-            .together
-            .session
-            .as_mut()
-            .filter(|s| s.snapshot.is_some())
-        else {
-            return false;
-        };
-        if session.watch.lookup.is_some() {
-            self.toast("Adding the previous video…");
-            return false;
-        }
-        let (tx, rx) = channel();
-        session.watch.lookup = Some(rx);
-        let ctx = self.ctx.clone();
-        self.backend.runtime().spawn(async move {
-            let _ = tx.send(video::lookup(id).await);
-            ctx.request_repaint();
-        });
-        true
     }
 
     pub(crate) fn add_session_song(&mut self, track: &Track) {
@@ -753,22 +725,6 @@ impl App {
                 player.set_sync_speed(1.0);
             }
             session.watch.sync = Default::default();
-        }
-        if let Some(song) = session
-            .watch
-            .lookup
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            session.watch.lookup = None;
-            if !session
-                .id
-                .as_ref()
-                .is_some_and(|id| session.outbox.add(id, song))
-            {
-                self.toast("Couldn’t add this video to the session");
-                return;
-            }
         }
         if let Some(profile) = profile {
             session.next_sample = Instant::now() + Duration::from_secs(1);
