@@ -433,8 +433,8 @@ impl Entry {
 /// without depending on the app layer above it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SearchScope {
-    #[default]
     All,
+    #[default]
     Songs,
     Videos,
     Artists,

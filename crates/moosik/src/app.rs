@@ -7,6 +7,7 @@
 mod captions;
 mod together;
 pub(crate) use together::Member as SessionMember;
+pub(crate) use together::video as youtube_link;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1554,6 +1555,7 @@ pub struct App {
     pub(crate) scoped_warnings: Vec<String>,
     pub(crate) searched: String,
     pub(crate) searching: bool,
+    pub(crate) searching_video_link: bool,
     pub(crate) results: SearchResults,
     pub(crate) results_generation: u64,
     pub(crate) scoped_results_generation: u64,
@@ -2285,6 +2287,7 @@ impl App {
             scoped_warnings: Vec::new(),
             searched: String::new(),
             searching: false,
+            searching_video_link: false,
             results: SearchResults::default(),
             results_generation: 0,
             scoped_results_generation: 0,
@@ -5915,7 +5918,7 @@ impl App {
                 return;
             }
             self.search_provider = Some(crate::model::Provider::Spotify);
-            self.search_scope = SearchScope::All;
+            self.search_scope = SearchScope::default();
         }
         if query == self.searched && self.search_provider == self.searched_provider {
             return;
@@ -5927,6 +5930,7 @@ impl App {
     fn clear_search_results(&mut self) {
         self.search_request = self.search_request.wrapping_add(1);
         self.scoped_search_request = self.scoped_search_request.wrapping_add(1);
+        self.searching_video_link = false;
         self.results = SearchResults::default();
         self.results_generation += 1;
         self.scoped_results_generation = self.scoped_results_generation.wrapping_add(1);
@@ -5947,9 +5951,12 @@ impl App {
         self.searched_provider = self.search_provider;
         self.searched = query.clone();
         self.searching = true;
+        // An explicit URL opens the video even when text search is scoped to local files.
+        let video = youtube_link::from_link(&query);
+        self.searching_video_link = video.is_some();
         self.backend
-            .search(self.search_request, self.search_provider, query);
-        if self.search_scope != SearchScope::All {
+            .search(self.search_request, self.search_provider, query, video);
+        if !self.searching_video_link && self.search_scope != SearchScope::All {
             self.fetch_scoped_search(self.search_scope);
         }
     }
@@ -6043,7 +6050,7 @@ impl App {
             return;
         }
         self.search_provider = provider;
-        self.search_scope = SearchScope::All;
+        self.search_scope = SearchScope::default();
         self.clear_search_results();
         self.clear_suggestions();
         let query = self.query.clone();
@@ -8636,7 +8643,7 @@ impl App {
             |provider| provider.search_scopes().contains(&self.search_scope),
         );
         if !supported {
-            self.search_scope = SearchScope::All;
+            self.search_scope = SearchScope::default();
         }
         if !available.contains(&crate::model::Provider::YouTubeMusic) && self.home_filter.is_some()
         {

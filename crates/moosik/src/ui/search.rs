@@ -19,6 +19,15 @@ use crate::widgets;
 
 pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let available = app.available_providers();
+    if app.searching_video_link {
+        crate::ui::page_title(ui, &app.palette, "YouTube video");
+        if app.searching {
+            widgets::skeleton_rows(ui, &app.palette, 1);
+        } else {
+            crate::ui::page_scroll(app, "search").show(ui, |ui| results_list(app, ui, true));
+        }
+        return;
+    }
     let heading = if app.searching {
         format!("Searching “{}”…", app.searched)
     } else if app.searched.is_empty() {
@@ -81,7 +90,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         }
         return;
     }
-    if app.results.is_empty() && app.search_scope == SearchScope::All {
+    if app.searched.is_empty() || (app.results.is_empty() && app.search_scope == SearchScope::All) {
         if app.searching {
             // The chips are always these, so they show from the start and the rows below land
             // where the results will; a click waits for the results.
@@ -142,7 +151,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     }
 
     crate::ui::page_scroll(app, "search").show(ui, |ui| {
-        results_list(app, ui);
+        results_list(app, ui, app.search_scope == SearchScope::All);
     });
 }
 
@@ -275,8 +284,7 @@ fn scope_chips(app: &mut App, ui: &mut egui::Ui, live: bool) {
     ui.add_space(4.0);
 }
 
-fn results_list(app: &mut App, ui: &mut egui::Ui) {
-    let all = app.search_scope == SearchScope::All;
+fn results_list(app: &mut App, ui: &mut egui::Ui, all: bool) {
     let revision = if all {
         app.results_generation.wrapping_mul(2)
     } else {

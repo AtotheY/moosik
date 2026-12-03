@@ -55,8 +55,8 @@ without uploading a playlist to YouTube or downloading the audio.
 
 ## Watch a YouTube video together
 
-In a Listen along room, open **Queue → Session queue**, paste a YouTube video link,
-and press **Enter**. Either person can add videos. Videos keep their place among
+In a Listen along room, paste a YouTube video link into the search bar. Open the
+video result’s menu and choose **Add to session queue**. Either person can add videos. Videos keep their place among
 songs in the shared queue. The host can also click the play icon on a video's cover
 to start it immediately.
 

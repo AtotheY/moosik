@@ -1856,20 +1856,37 @@ impl Backend {
         self.ctx.copy_text(text);
     }
 
-    pub fn search(&self, request: u64, provider: Option<Provider>, query: String) {
+    pub fn search(
+        &self,
+        request: u64,
+        provider: Option<Provider>,
+        query: String,
+        video: Option<moosik_resolve::VideoId>,
+    ) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let context = self.search_context();
         let epoch = self.browse_epoch.load(Ordering::Acquire);
         let spotify_signed_in = crate::spotify::is_signed_in();
         self.rt.spawn(async move {
-            let result = search_sources(
-                &context,
-                provider,
-                &query,
-                SearchScope::All,
-                spotify_signed_in,
-            )
-            .await;
+            let result = if let Some(id) = video {
+                let song = crate::app::youtube_link::lookup(id).await;
+                Ok((
+                    SearchResults {
+                        items: vec![Entry::Video(song.track())],
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ))
+            } else {
+                search_sources(
+                    &context,
+                    provider,
+                    &query,
+                    SearchScope::All,
+                    spotify_signed_in,
+                )
+                .await
+            };
             if !context.sources_current() {
                 return;
             }
