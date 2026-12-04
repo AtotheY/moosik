@@ -762,6 +762,21 @@ impl PlayQueue {
         added
     }
 
+    /// Keep played occurrences and upcoming hand-picked tracks in their current play order.
+    pub(crate) fn replace_radio_tail(
+        &mut self,
+        fresh: &[Track],
+        chosen: &std::collections::HashSet<String>,
+    ) {
+        let mut remove = self.upcoming(RepeatMode::Off, Some(chosen));
+        remove.retain(|&index| !chosen.contains(&self.tracks[index].video_id));
+        remove.sort_unstable();
+        for index in remove.into_iter().rev() {
+            self.remove(index);
+        }
+        self.append_radio(fresh, Some(chosen));
+    }
+
     /// Identifies occurrences and their playback order; invalidates stale drags and Undo.
     pub(crate) fn edit_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -1014,6 +1029,31 @@ mod tests {
         ids.iter().map(|s| track(s)).collect()
     }
 
+    #[test]
+    fn tuning_preserves_current_resume_and_manual_tracks_in_play_order() {
+        let chosen = set(&["manual", "next"]);
+        for shuffle in [false, true] {
+            let mut q = PlayQueue::new(7);
+            q.restore_session(
+                tracks(&["current", "old", "manual", "next", "old2"]),
+                Some(0),
+                Some(37.0),
+                shuffle,
+                Some(&chosen),
+            );
+            let before = ids(&q, &q.upcoming(RepeatMode::Off, Some(&chosen)));
+            let kept: Vec<_> = before
+                .into_iter()
+                .filter(|id| chosen.contains(id))
+                .collect();
+            q.replace_radio_tail(&tracks(&["new", "current", "manual", "new"]), &chosen);
+            let after = ids(&q, &q.upcoming(RepeatMode::Off, Some(&chosen)));
+            assert_eq!(after, [kept, vec!["new".to_owned()]].concat());
+            assert_eq!(q.current_track().unwrap().video_id, "current");
+            assert_eq!(q.resume_here(), Some(37.0));
+        }
+    }
+
     fn mixed_tracks() -> Vec<Track> {
         let mut local = track("music/local-track.flac");
         local.local_path = Some(std::sync::Arc::from(std::path::Path::new(
@@ -1037,6 +1077,8 @@ mod tests {
 
     fn radio(chosen: &[&str]) -> Radio {
         Radio {
+            filters: Vec::new(),
+            tuning: None,
             state: River::Dead,
             seed: String::new(),
             chosen: set(chosen),

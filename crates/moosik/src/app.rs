@@ -900,6 +900,8 @@ pub(crate) enum River {
 /// is ever asked for a page; what it delivered stays either way.
 #[derive(Clone, Debug)]
 pub(crate) struct Radio {
+    pub(crate) filters: Vec<crate::innertube::MixFilter>,
+    pub(crate) tuning: Option<u64>,
     pub(crate) state: River,
     /// The video id a pending river seeds from — the queue's last track — and the reseed
     /// fallback once flowing.
@@ -948,6 +950,8 @@ impl Radio {
     /// The latent river for a hand-picked queue. `None` only for an empty queue.
     fn pending(tracks: &[Track]) -> Option<Self> {
         Some(Self {
+            filters: Vec::new(),
+            tuning: None,
             state: River::Pending,
             seed: nearest_song_id(tracks, tracks.len().checked_sub(1)?)?,
             chosen: tracks.iter().map(|t| t.video_id.clone()).collect(),
@@ -1809,6 +1813,7 @@ pub struct App {
     pub(crate) repeat: RepeatMode,
     /// A river extension is in flight. Guards the low-water trigger, which runs every frame.
     radio_loading: bool,
+    mix_tune_request: u64,
     spotify_autoplay: Option<SpotifyAutoplay>,
     /// The Up Next panel is open.
     pub(crate) upnext_open: bool,
@@ -2400,6 +2405,7 @@ impl App {
             radio: None,
             repeat: RepeatMode::Off,
             radio_loading: false,
+            mix_tune_request: 0,
             spotify_autoplay: None,
             upnext_open: queue,
             queue_undo: None,
@@ -3714,7 +3720,16 @@ impl App {
                         self.backend.seed_mix(seed);
                     }
                     RiverCall::Follow { token, reseed } => {
-                        self.backend.extend_mix(token, reseed);
+                        let tuned = self
+                            .radio
+                            .as_ref()
+                            .and_then(|r| {
+                                r.filters
+                                    .iter()
+                                    .find(|f| f.selected && !f.label.eq_ignore_ascii_case("all"))
+                            })
+                            .map(|f| f.target.clone());
+                        self.backend.extend_mix(token, reseed, tuned);
                     }
                 }
             }
@@ -7393,6 +7408,8 @@ impl App {
                     // A mix opens a flowing river, where a hand-picked start opens a latent one.
                     // No token means the mix itself was one page long.
                     let radio = Some(Radio {
+                        filters: queue.filters,
+                        tuning: None,
                         state: queue.next.map_or(River::Dead, River::Open),
                         chosen: std::iter::once(seed.clone()).collect(),
                         seed: seed.clone(),
@@ -7409,6 +7426,39 @@ impl App {
                         self.prefetch_next();
                     } else {
                         self.start_queue(queue.tracks, 0, radio);
+                    }
+                }
+                Event::MixTuned {
+                    request,
+                    label,
+                    result,
+                } => {
+                    let following = self.following();
+                    let Some(radio) = self.radio.as_mut().filter(|r| r.tuning == Some(request))
+                    else {
+                        continue;
+                    };
+                    radio.tuning = None;
+                    if following {
+                        continue;
+                    }
+                    match result {
+                        Ok(queue) => {
+                            self.q.replace_radio_tail(&queue.tracks, &radio.chosen);
+                            radio.state = queue.next.map_or(River::Dead, River::Open);
+                            if queue.filters.iter().any(|f| f.label == label) {
+                                radio.filters = queue.filters;
+                            }
+                            for filter in &mut radio.filters {
+                                filter.selected = filter.label == label;
+                            }
+                            self.queue_undo = None;
+                            self.prefetch_next();
+                            self.save_playback();
+                        }
+                        Err(error) => {
+                            self.toast_error(&failure_text("Could not tune the mix", &error))
+                        }
                     }
                 }
                 Event::QueuedMix { request, tracks } => {
@@ -7453,6 +7503,7 @@ impl App {
                             .append_radio(&queue.tracks, self.radio.as_ref().map(|r| &r.chosen));
                         tracing::debug!(added, "seeded the autoplay tail");
                         if let Some(radio) = &mut self.radio {
+                            radio.filters = queue.filters;
                             radio.state = landed(added, queue.next);
                         }
                         self.q.trim_played_prefix();
@@ -7906,7 +7957,10 @@ impl App {
     /// queue and its river are remembered for `Previous`, and the panel is asked to show the new
     /// queue's start. `start` is the track about to play, which a shuffle draws first.
     fn replace_queue(&mut self, tracks: Vec<Track>, start: usize, radio: Option<Radio>) {
-        let old = std::mem::replace(&mut self.radio, radio);
+        let mut old = std::mem::replace(&mut self.radio, radio);
+        if let Some(old) = &mut old {
+            old.tuning = None;
+        }
         self.q
             .replace(tracks, old, start, self.radio.as_ref().map(|r| &r.chosen));
         // A brand new queue, so the panel should show its start — matching what the queue
@@ -8076,6 +8130,14 @@ impl App {
                 .start(&track, context, start_at.unwrap_or(0.0));
         }
         self.play_generation = self.start_track(track, handle, volume, start_at);
+    }
+
+    pub(crate) fn tune_mix(&mut self, filter: crate::innertube::MixFilter) {
+        if let Some(radio) = &mut self.radio {
+            self.mix_tune_request = self.mix_tune_request.wrapping_add(1);
+            radio.tuning = Some(self.mix_tune_request);
+            self.backend.tune_mix(self.mix_tune_request, filter);
+        }
     }
 
     /// Ask for the next track's stream ahead of time. Under shuffle too: the order is drawn when
@@ -9101,6 +9163,9 @@ impl App {
             {
                 self.q.undo_edit(snapshot);
                 self.radio = radio;
+                if let Some(radio) = &mut self.radio {
+                    radio.tuning = None;
+                }
                 self.prefetch_next();
                 self.save_playback();
                 self.toast("Queue edit undone");
@@ -9156,6 +9221,9 @@ impl App {
             }
             Action::Clear { .. } => {
                 self.q.cancel_pending_mixes();
+                if let Some(radio) = &mut self.radio {
+                    radio.tuning = None;
+                }
                 // Closing this river also rejects any continuation already in flight.
                 if let Some(radio) = &mut self.radio {
                     radio.state = River::Dead;
@@ -12063,6 +12131,8 @@ mod tests {
 
     fn radio(state: River, seed: &str, chosen: &[&str]) -> Radio {
         Radio {
+            filters: Vec::new(),
+            tuning: None,
             state,
             seed: seed.to_owned(),
             chosen: chosen.iter().map(|s| (*s).to_owned()).collect(),

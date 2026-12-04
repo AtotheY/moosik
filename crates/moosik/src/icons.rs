@@ -63,6 +63,7 @@ icons! {
     Repeat1 => "repeat-1",
     Search => "search",
     Settings => "settings",
+    SlidersHorizontal => "sliders-horizontal",
     Shuffle => "shuffle",
     Smile => "smile",
     SkipBackFilled => "skip-back-filled",

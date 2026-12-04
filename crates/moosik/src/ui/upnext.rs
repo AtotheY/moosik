@@ -493,6 +493,123 @@ fn session_queue(app: &mut App, ui: &mut egui::Ui, page: bool) {
     }
 }
 
+fn filter_group(filter: &crate::innertube::MixFilter) -> &'static str {
+    match filter.label.to_ascii_lowercase().as_str() {
+        "all" | "familiar" | "discover" | "blend" => "Song selection",
+        "popular" | "deep cuts" | "new releases" => "Popularity & releases",
+        "downbeat" | "upbeat" | "pump-up" | "workout" | "chill" | "focus" => "Mood",
+        label
+            if label
+                .strip_suffix('s')
+                .is_some_and(|year| year.len() == 4 && year.parse::<u16>().is_ok()) =>
+        {
+            "Decade"
+        }
+        _ if filter.target.playlist_id.starts_with("RDATg") => "Genre",
+        _ => "More filters",
+    }
+}
+
+fn mix_picker(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    filters: &[crate::innertube::MixFilter],
+    loading: bool,
+) -> Option<usize> {
+    if filters.len() < 2 {
+        return None;
+    }
+    let selected = filters
+        .iter()
+        .find(|f| f.selected && !f.label.eq_ignore_ascii_case("all"));
+    let label = if loading {
+        "Tuning…"
+    } else {
+        selected.map_or("Tune mix", |f| &f.label)
+    };
+    let compact = ui.available_width() < 149.0 || label.chars().count() > 16;
+    let trigger = if compact {
+        widgets::icon_chip(ui, p, Icon::SlidersHorizontal, 16.0)
+    } else {
+        let response = widgets::outline_button(ui, p, &format!("    {label}"));
+        Icon::SlidersHorizontal.image(p.secondary, 12.0).paint_at(
+            ui,
+            egui::Rect::from_center_size(
+                response.rect.left_center() + egui::vec2(12.0, 0.0),
+                egui::Vec2::splat(12.0),
+            ),
+        );
+        response
+    }
+    .on_hover_text(format!(
+        "Tune mix · {}",
+        selected.map_or("All", |f| &f.label)
+    ));
+    trigger.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Tune mix"));
+    let mut picked = None;
+    let screen = ui.ctx().content_rect();
+    let space = (screen.bottom() - trigger.rect.bottom()).max(trigger.rect.top() - screen.top());
+    let menu_height = (space - 20.0).clamp(80.0, 340.0);
+    egui::Popup::menu(&trigger)
+        .frame(widgets::menu_frame(ui, p))
+        .align(egui::RectAlign::BOTTOM_END)
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .width(244.0)
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(menu_height)
+                .show(ui, |ui| {
+                    ui.set_width(244.0);
+                    for group in [
+                        "Song selection",
+                        "Popularity & releases",
+                        "Genre",
+                        "Mood",
+                        "Decade",
+                        "More filters",
+                    ] {
+                        let mut items = filters
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| filter_group(f) == group)
+                            .peekable();
+                        if items.peek().is_none() {
+                            continue;
+                        }
+                        ui.label(
+                            egui::RichText::new(group)
+                                .font(theme::semibold(12.0))
+                                .color(p.secondary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, f) in items {
+                                let chip = if f.selected {
+                                    widgets::chip(ui, p, &f.label, true)
+                                } else {
+                                    widgets::outline_button(ui, p, &f.label)
+                                };
+                                chip.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        &f.label,
+                                    )
+                                });
+                                if chip.clicked() {
+                                    if !f.selected || loading {
+                                        picked = Some(i);
+                                    }
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.add_space(5.0);
+                    }
+                });
+        });
+    picked
+}
+
 fn queue_contents(app: &mut App, ui: &mut egui::Ui, page: bool) {
     let has_current = app.q.current_track().is_some();
     let session_only =
@@ -519,7 +636,16 @@ fn queue_contents(app: &mut App, ui: &mut egui::Ui, page: bool) {
     let show_section = has_current || in_room || !upcoming.is_empty() || undo;
     if show_section {
         let title = if in_room { "Personal queue" } else { "Next up" };
-        crate::ui::queue_edit::toolbar(Scope::Personal, ui, &app.palette, title, undo, |_| {});
+        let mut picked = None;
+        crate::ui::queue_edit::toolbar(Scope::Personal, ui, &app.palette, title, undo, |ui| {
+            if let Some(radio) = app.radio.as_ref().filter(|_| !app.following()) {
+                picked = mix_picker(ui, &app.palette, &radio.filters, radio.tuning.is_some())
+                    .map(|i| radio.filters[i].clone());
+            }
+        });
+        if let Some(filter) = picked {
+            app.tune_mix(filter);
+        }
         ui.add_space(4.0);
     }
 
