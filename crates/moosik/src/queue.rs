@@ -768,13 +768,35 @@ impl PlayQueue {
         fresh: &[Track],
         chosen: &std::collections::HashSet<String>,
     ) {
-        let mut remove = self.upcoming(RepeatMode::Off, Some(chosen));
-        remove.retain(|&index| !chosen.contains(&self.tracks[index].video_id));
-        remove.sort_unstable();
-        for index in remove.into_iter().rev() {
-            self.remove(index);
+        let mut keep = vec![true; self.tracks.len()];
+        for index in self.upcoming(RepeatMode::Off, Some(chosen)) {
+            keep[index] = chosen.contains(&self.tracks[index].video_id);
         }
+        let mut flags = keep.iter();
+        self.tracks.retain(|_| *flags.next().unwrap());
+        let mut next = 0;
+        let indices: Vec<_> = keep
+            .into_iter()
+            .map(|kept| {
+                kept.then(|| {
+                    let index = next;
+                    next += 1;
+                    index
+                })
+            })
+            .collect();
+        self.reindex(|i| indices[i]);
         self.append_radio(fresh, Some(chosen));
+        // Previous should keep the deliberately tuned queue. Later autoplay pages can
+        // still be trimmed back to this length when rewinding.
+        self.history.played.retain_mut(|point| {
+            let Some(index) = indices.get(point.index).copied().flatten() else {
+                return false;
+            };
+            point.index = index;
+            point.queue_len = self.tracks.len();
+            true
+        });
     }
 
     /// Identifies occurrences and their playback order; invalidates stale drags and Undo.
@@ -1052,6 +1074,35 @@ mod tests {
             assert_eq!(q.current_track().unwrap().video_id, "current");
             assert_eq!(q.resume_here(), Some(37.0));
         }
+    }
+
+    #[test]
+    fn previous_after_tuning_rewinds_within_the_mix_before_restoring_the_old_queue() {
+        let mut q = queue(&["earlier queue"], 0);
+        q.replace(
+            tracks(&["seed", "second", "old radio", "manual"]),
+            None,
+            0,
+            None,
+        );
+        q.set_current(0);
+        q.remember_current();
+        q.set_current(1);
+        let chosen = set(&["seed", "manual"]);
+        q.replace_radio_tail(&tracks(&["new radio"]), &chosen);
+        q.append_radio(&tracks(&["later autoplay"]), Some(&chosen));
+
+        let Some(Rewind::WithinQueue { index, queue_len }) = q.rewind() else {
+            panic!("Previous must return to the song just heard");
+        };
+        q.truncate(queue_len);
+        q.set_current(index);
+        assert_eq!(q.current_track().unwrap().video_id, "seed");
+        assert_eq!(
+            ids(&q, &q.upcoming(RepeatMode::Off, Some(&chosen))),
+            ["second", "manual", "new radio"]
+        );
+        assert!(matches!(q.rewind(), Some(Rewind::PreviousQueue { .. })));
     }
 
     fn mixed_tracks() -> Vec<Track> {
