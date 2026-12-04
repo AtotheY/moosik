@@ -49,6 +49,15 @@ fn queue() {
         let mut images = Images::new();
         let mut stats = Stats::new(false);
         let palette = theme::Palette::dark();
+        let captured =
+            serde_json::from_str(include_str!("../../../fixtures/watch-wrapped-radio.json"))
+                .unwrap();
+        let mut filters = crate::innertube::parse_watch_queue(&captured).filters;
+        assert!(
+            filters
+                .iter()
+                .any(|f| f.label == "Familiar" && f.target.params.is_some())
+        );
         let mut initialized = false;
         let mut h = Harness::builder().with_size([width, 360.0]).build_ui_state(
             |ui, queue: &mut PlayQueue| {
@@ -81,7 +90,13 @@ fn queue() {
                             &palette,
                             "Next up",
                             false,
-                            |_| {},
+                            |ui| {
+                                if let Some(i) = super::mix_picker(ui, &palette, &filters, false) {
+                                    for (index, f) in filters.iter_mut().enumerate() {
+                                        f.selected = index == i;
+                                    }
+                                }
+                            },
                         );
                         ui.add_space(4.0);
                         let now = Default::default();
@@ -119,6 +134,13 @@ fn queue() {
         );
         h.state_mut().set_current(0);
         h.step();
+        h.get_by_label("Tune mix").click();
+        h.run();
+        h.get_by_label("Familiar");
+        screenshot(&mut h, &dir, &format!("{size}-mix-menu"));
+        h.get_by_label("Familiar").click();
+        h.run();
+        assert!(h.query_by_label("Song selection").is_none());
         assert_eq!(h.query_all_by_label("Remove from queue").count(), 3);
         let remove = h.get_all_by_label("Remove from queue").nth(1).unwrap();
         remove.hover();

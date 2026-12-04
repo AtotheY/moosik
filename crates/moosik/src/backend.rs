@@ -419,6 +419,11 @@ pub enum Event {
         seed: String,
         queue: crate::innertube::WatchQueue,
     },
+    MixTuned {
+        request: u64,
+        label: String,
+        result: Result<crate::innertube::WatchQueue, String>,
+    },
     QueuedMix {
         request: u64,
         tracks: Result<Vec<Track>, String>,
@@ -2881,6 +2886,25 @@ impl Backend {
         });
     }
 
+    pub fn tune_mix(&self, request: u64, filter: crate::innertube::MixFilter) {
+        let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let result = api
+                .watch(&filter.target)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            Self::emit(
+                &tx,
+                &ctx,
+                Event::MixTuned {
+                    request,
+                    label: filter.label,
+                    result,
+                },
+            );
+        });
+    }
+
     /// Radio for a song: the `next` endpoint's watch queue.
     pub fn start_mix(&self, video_id: String) {
         if crate::model::is_spotify_id(&video_id) {
@@ -2956,12 +2980,21 @@ impl Backend {
     /// The next ~50 tracks of a radio river. `reseed` is the video id playing now: a dead
     /// token is never retried, `next` is re-seeded from it instead, and either way the new
     /// tracks come back through the same event for the app to append.
-    pub fn extend_mix(&self, token: String, reseed: String) {
+    pub fn extend_mix(
+        &self,
+        token: String,
+        reseed: String,
+        tuned: Option<crate::model::WatchTarget>,
+    ) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let event = match api.mix_more(&token).await {
                 Ok(queue) => Event::MixMore { token, queue },
-                Err(follow_error) => match api.mix(&reseed).await {
+                Err(follow_error) => match if let Some(target) = tuned {
+                    api.watch(&target).await
+                } else {
+                    api.mix(&reseed).await
+                } {
                     Ok(queue) => Event::MixMore { token, queue },
                     Err(e) => Event::MixMoreFailed {
                         token,

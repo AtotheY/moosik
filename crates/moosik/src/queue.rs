@@ -762,6 +762,43 @@ impl PlayQueue {
         added
     }
 
+    /// Keep played occurrences and upcoming hand-picked tracks in their current play order.
+    pub(crate) fn replace_radio_tail(
+        &mut self,
+        fresh: &[Track],
+        chosen: &std::collections::HashSet<String>,
+    ) {
+        let mut keep = vec![true; self.tracks.len()];
+        for index in self.upcoming(RepeatMode::Off, Some(chosen)) {
+            keep[index] = chosen.contains(&self.tracks[index].video_id);
+        }
+        let mut flags = keep.iter();
+        self.tracks.retain(|_| *flags.next().unwrap());
+        let mut next = 0;
+        let indices: Vec<_> = keep
+            .into_iter()
+            .map(|kept| {
+                kept.then(|| {
+                    let index = next;
+                    next += 1;
+                    index
+                })
+            })
+            .collect();
+        self.reindex(|i| indices[i]);
+        self.append_radio(fresh, Some(chosen));
+        // Previous should keep the deliberately tuned queue. Later autoplay pages can
+        // still be trimmed back to this length when rewinding.
+        self.history.played.retain_mut(|point| {
+            let Some(index) = indices.get(point.index).copied().flatten() else {
+                return false;
+            };
+            point.index = index;
+            point.queue_len = self.tracks.len();
+            true
+        });
+    }
+
     /// Identifies occurrences and their playback order; invalidates stale drags and Undo.
     pub(crate) fn edit_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -1014,6 +1051,60 @@ mod tests {
         ids.iter().map(|s| track(s)).collect()
     }
 
+    #[test]
+    fn tuning_preserves_current_resume_and_manual_tracks_in_play_order() {
+        let chosen = set(&["manual", "next"]);
+        for shuffle in [false, true] {
+            let mut q = PlayQueue::new(7);
+            q.restore_session(
+                tracks(&["current", "old", "manual", "next", "old2"]),
+                Some(0),
+                Some(37.0),
+                shuffle,
+                Some(&chosen),
+            );
+            let before = ids(&q, &q.upcoming(RepeatMode::Off, Some(&chosen)));
+            let kept: Vec<_> = before
+                .into_iter()
+                .filter(|id| chosen.contains(id))
+                .collect();
+            q.replace_radio_tail(&tracks(&["new", "current", "manual", "new"]), &chosen);
+            let after = ids(&q, &q.upcoming(RepeatMode::Off, Some(&chosen)));
+            assert_eq!(after, [kept, vec!["new".to_owned()]].concat());
+            assert_eq!(q.current_track().unwrap().video_id, "current");
+            assert_eq!(q.resume_here(), Some(37.0));
+        }
+    }
+
+    #[test]
+    fn previous_after_tuning_rewinds_within_the_mix_before_restoring_the_old_queue() {
+        let mut q = queue(&["earlier queue"], 0);
+        q.replace(
+            tracks(&["seed", "second", "old radio", "manual"]),
+            None,
+            0,
+            None,
+        );
+        q.set_current(0);
+        q.remember_current();
+        q.set_current(1);
+        let chosen = set(&["seed", "manual"]);
+        q.replace_radio_tail(&tracks(&["new radio"]), &chosen);
+        q.append_radio(&tracks(&["later autoplay"]), Some(&chosen));
+
+        let Some(Rewind::WithinQueue { index, queue_len }) = q.rewind() else {
+            panic!("Previous must return to the song just heard");
+        };
+        q.truncate(queue_len);
+        q.set_current(index);
+        assert_eq!(q.current_track().unwrap().video_id, "seed");
+        assert_eq!(
+            ids(&q, &q.upcoming(RepeatMode::Off, Some(&chosen))),
+            ["second", "manual", "new radio"]
+        );
+        assert!(matches!(q.rewind(), Some(Rewind::PreviousQueue { .. })));
+    }
+
     fn mixed_tracks() -> Vec<Track> {
         let mut local = track("music/local-track.flac");
         local.local_path = Some(std::sync::Arc::from(std::path::Path::new(
@@ -1037,6 +1128,8 @@ mod tests {
 
     fn radio(chosen: &[&str]) -> Radio {
         Radio {
+            filters: Vec::new(),
+            tuning: None,
             state: River::Dead,
             seed: String::new(),
             chosen: set(chosen),

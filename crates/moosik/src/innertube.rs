@@ -1914,12 +1914,43 @@ fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 // Watch queue
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+pub struct MixFilter {
+    pub label: String,
+    pub selected: bool,
+    pub target: crate::model::WatchTarget,
+}
+
+fn mix_filters(queue: &Value) -> Vec<MixFilter> {
+    queue
+        .pointer("/subHeaderChipCloud/chipCloudRenderer/chips")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let chip = item.get("chipCloudChipRenderer")?;
+            let label = text(chip.get("text")?);
+            let command =
+                chip.pointer("/navigationEndpoint/queueUpdateCommand/fetchContentsCommand")?;
+            (!label.is_empty()).then_some(MixFilter {
+                label,
+                selected: chip
+                    .get("isSelected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                target: watch_target(command)?,
+            })
+        })
+        .collect()
+}
+
 /// A radio queue: its tracks, and how to ask for more.
 ///
 /// A dedicated type rather than [`Page`]: a queue is tracks, not mixed entries, and its cursor
 /// is a `nextRadioContinuationData` token rather than a browse continuation.
 #[derive(Debug, Default)]
 pub struct WatchQueue {
+    pub filters: Vec<MixFilter>,
     pub tracks: Vec<Track>,
     /// Follow it with `next` for ~50 more tracks. `None` ends the river.
     pub next: Option<String>,
@@ -1938,7 +1969,8 @@ pub struct WatchQueue {
 /// [`continuation_token`] walks for, and conflating them would surprise the browse flows that
 /// share that walker.
 pub fn parse_watch_queue(root: &Value) -> WatchQueue {
-    let Some(panel) = find_key(root, "musicQueueRenderer")
+    let queue = find_key(root, "musicQueueRenderer");
+    let Some(panel) = queue
         .and_then(|q| q.get("content"))
         .and_then(|c| c.get("playlistPanelRenderer"))
         .or_else(|| root.pointer("/continuationContents/playlistPanelContinuation"))
@@ -1961,6 +1993,7 @@ pub fn parse_watch_queue(root: &Value) -> WatchQueue {
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
     WatchQueue {
+        filters: queue.map(mix_filters).unwrap_or_default(),
         tracks,
         next,
         like: playback_like(root),
