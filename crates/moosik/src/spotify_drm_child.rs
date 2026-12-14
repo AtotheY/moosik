@@ -153,7 +153,7 @@ mod windows {
         let webview = WebViewBuilder::new_with_web_context(&mut context)
             .with_additional_browser_args(
                 "--disable-gpu --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling \
-                 --disable-features=HardwareMediaKeyHandling",
+                 --disable-features=HardwareMediaKeyHandling --mse-audio-buffer-size-limit-mb=64",
             )
             .with_url(&page)
             .with_navigation_handler({
