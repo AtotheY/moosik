@@ -140,6 +140,9 @@ pub enum Event {
         video_id: String,
         percent: f32,
     },
+    /// A control another Spotify app sent this device: pause, seek, volume, or a play
+    /// request for a specific track.
+    SpotifyRemote(moosik_spotify::RemoteCommand),
     DownloadDone {
         video_id: String,
         path: std::path::PathBuf,
@@ -1527,8 +1530,9 @@ impl Backend {
 
         let (tx, rx) = channel();
 
-        let api = Arc::new(Api::new()?);
-        // One pool for the guest `player` requests and the stream ranges after them, kept warm
+        Self::spawn_spotify_remote(&rt, tx.clone(), ctx.clone());
+
+        let api = Arc::new(Api::new()?); // One pool for the guest `player` requests and the stream ranges after them, kept warm
         // between tracks: a new connection to the stream host costs ~1.3 s before the first byte,
         // a pooled one ~0.7 s for a whole MiB (measured 2026-09-23).
         let stream_http = reqwest::Client::builder()
@@ -1593,6 +1597,50 @@ impl Backend {
         }
     }
 
+    /// Listens for Spotify's remote control for the whole app's life: register this device
+    /// so other Spotify apps can see and target it, then forward every control command to
+    /// the app. The loop re-arms whenever the session is missing, the connection drops, or
+    /// the access token rotates and the old transport's dealer goes with it.
+    fn spawn_spotify_remote(rt: &tokio::runtime::Runtime, tx: Sender<Event>, ctx: egui::Context) {
+        rt.spawn(async move {
+            loop {
+                if let Ok(transport) = crate::spotify::transport().await {
+                    if let Err(error) = transport.register_presence().await {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "Spotify presence registration failed"
+                        );
+                    }
+                    match transport.dealer_events().await {
+                        Ok(mut events) => loop {
+                            match events.recv().await {
+                                Ok(message) => {
+                                    if !moosik_spotify::is_command_uri(&message.uri) {
+                                        continue;
+                                    }
+                                    for command in moosik_spotify::remote_commands(&message.payload)
+                                    {
+                                        Backend::emit(&tx, &ctx, Event::SpotifyRemote(command));
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        },
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %format!("{error:#}"),
+                                "Spotify remote channel unavailable"
+                            );
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
     /// Download one track to `~/Music/moosik`, reporting progress, then write its tags and cover.
     /// Completion carries the `Track` back so the app can add it to the index.
     pub fn download_track(&self, track: Track, format: &'static str) {

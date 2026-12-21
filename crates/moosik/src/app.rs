@@ -4212,6 +4212,53 @@ impl App {
         }
     }
 
+    /// A control another Spotify app sent this device: pause/resume, seek, volume, or
+    /// a play request. A play request for the track already playing just applies the
+    /// requested pause state and position; anything else is a song request and takes
+    /// over the queue, the way a play from the Spotify app would.
+    fn apply_spotify_remote(&mut self, command: moosik_spotify::RemoteCommand) {
+        if !crate::spotify::is_signed_in() {
+            return;
+        }
+        match command {
+            moosik_spotify::RemoteCommand::Pause(paused) => {
+                self.set_media_paused(paused);
+            }
+            moosik_spotify::RemoteCommand::Seek(seconds) => {
+                if let Some(player) = &self.player {
+                    player.seek(seconds);
+                }
+            }
+            moosik_spotify::RemoteCommand::Volume(percent) => {
+                self.set_user_volume(percent.clamp(0.0, 100.0));
+            }
+            moosik_spotify::RemoteCommand::Play {
+                track,
+                paused,
+                start,
+            } => {
+                let track = crate::spotify::track(track);
+                if self
+                    .q
+                    .current_track()
+                    .is_some_and(|current| current.video_id == track.video_id)
+                {
+                    self.set_media_paused(paused);
+                    if let Some(start) = start
+                        && let Some(player) = &self.player
+                    {
+                        player.seek(start);
+                    }
+                    return;
+                }
+                self.start_from(vec![track], 0);
+                if paused {
+                    self.set_media_paused(true);
+                }
+            }
+        }
+    }
+
     fn is_maximized(ctx: &egui::Context) -> bool {
         ctx.input(|i| i.viewport().maximized.unwrap_or(false))
     }
@@ -6357,6 +6404,7 @@ impl App {
                 Event::DownloadProgress { video_id, percent } => {
                     self.download_progress.insert(video_id, percent);
                 }
+                Event::SpotifyRemote(command) => self.apply_spotify_remote(command),
                 Event::DownloadDone {
                     video_id,
                     path,

@@ -1,5 +1,4 @@
 use std::{
-    io::Read,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -7,19 +6,14 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
 use reqwest::{
     Client, Method,
     header::{HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, OnceCell, oneshot, watch},
+    sync::{Mutex, OnceCell, watch},
     task::JoinHandle,
-};
-use tokio_tungstenite::tungstenite::{
-    Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
 use url::Url;
 
@@ -53,9 +47,11 @@ struct Inner {
     playback_registration: Mutex<u64>,
     playback_session: String,
     verification_sequence: AtomicU64,
+    dealer: Mutex<Option<std::sync::Arc<crate::dealer::Dealer>>>,
+    presence: Mutex<bool>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrackMetadata {
     pub uri: String,
     pub title: String,
@@ -70,7 +66,7 @@ pub struct PreparedTrack {
     pub metadata: TrackMetadata,
     pub file_id: String,
     signed_url: OnceCell<Url>,
-    dealer: Dealer,
+    dealer: TrackDealer,
     reporting: Option<Mutex<ReportingState>>,
     verification: Option<StreamVerification>,
 }
@@ -270,20 +266,23 @@ pub struct RangeData {
     pub total_len: u64,
 }
 
-struct Dealer {
-    task: JoinHandle<()>,
+struct TrackDealer {
+    shared: std::sync::Arc<crate::dealer::Dealer>,
+    pump: JoinHandle<()>,
+    #[allow(dead_code)]
+    selections: tokio::sync::watch::Sender<Option<SelectedPlayback>>,
     selected: watch::Receiver<Option<SelectedPlayback>>,
 }
 
-impl Drop for Dealer {
+impl Drop for TrackDealer {
     fn drop(&mut self) {
-        self.task.abort();
+        self.pump.abort();
     }
 }
 
 impl PreparedTrack {
     pub fn dealer_connected(&self) -> bool {
-        !self.dealer.task.is_finished()
+        self.dealer.shared.running()
     }
 
     pub fn record_playback_media(&self, total_bytes: u64, persistent_cached: bool) {
@@ -303,6 +302,25 @@ impl PreparedTrack {
                 .borrow()
                 .as_ref()
                 .is_some_and(|selection| selection.file_id == self.file_id)
+    }
+}
+
+/// Replays dealer pushes into this track's manifest and selection watches until the
+/// track is done with them.
+async fn pump_dealer(
+    mut events: tokio::sync::broadcast::Receiver<crate::dealer::DealerMessage>,
+    wanted: String,
+    manifests: tokio::sync::watch::Sender<Option<Value>>,
+    selections: tokio::sync::watch::Sender<Option<SelectedPlayback>>,
+) {
+    loop {
+        match events.recv().await {
+            Ok(message) => {
+                observe_dealer_payload(&message.payload, &wanted, &manifests, &selections);
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
     }
 }
 
@@ -483,6 +501,8 @@ impl Transport {
                 playback_registration: Mutex::new(0),
                 playback_session: now_ms()?.to_string(),
                 verification_sequence: AtomicU64::new(0),
+                dealer: Mutex::new(None),
+                presence: Mutex::new(false),
             }),
         })
     }
@@ -579,33 +599,26 @@ impl Transport {
         track.metadata = self.metadata(uri).await.unwrap_or(track.metadata);
         Ok(track)
     }
-
     pub async fn prepare_for_playback(&self, uri: &str) -> Result<PreparedTrack> {
         track_id(uri)?;
         if self.inner.expires_at <= now_ms()? {
             return Err(Error::AuthorizationExpired);
         }
-        let (dealer, connection_id, mut manifests) = self.connect_dealer(uri).await?;
+        let dealer = self.shared_dealer().await?;
+        let connection_id = wait_connection(&dealer).await?;
+        let events = dealer.subscribe();
         let device = &self.inner.device_id;
         let mut registration = self.inner.playback_registration.lock().await;
         *registration = registration.wrapping_add(1);
         let registration_id = *registration;
-        let registered = self.api(Method::POST, "/track-playback/v1/devices", Some(json!({
-            "device": {
-                "brand":"spotify", "device_id":device, "device_type":"computer", "metadata":{},
-                "model":"web_player", "name":"Moosik", "is_group":false, "is_public":false,
-                "platform_identifier":PLATFORM,
-                "correlation_id":correlation(), "client_version":HARMONY,
-                "capabilities": {
-                    "change_volume":true, "enable_play_token":true, "supports_file_media_type":true,
-                    "play_token_lost_behavior":"pause", "disable_connect":false, "audio_podcasts":true,
-                    "video_playback":false, "manifest_formats":["file_ids_mp4","file_ids_mp4_dual"],
-                    "supports_preferred_media_type":true, "supports_playback_offsets":true, "supports_playback_speed":true
-                }
-            },
-            "connection_id":connection_id, "client_version":HARMONY, "volume":65535,
-            "outro_endcontent_snooping":false
-        })), "device registration").await?;
+        let registered = self
+            .api(
+                Method::POST,
+                "/track-playback/v1/devices",
+                Some(register_device_body(device, &connection_id)),
+                "device registration",
+            )
+            .await?;
         self.api(Method::POST, &format!("/connect-state/v1/player/command/from/{device}/to/{device}"), Some(json!({
             "command": {
                 "context":{"uri":uri,"url":format!("context://{uri}"),"metadata":{}},
@@ -616,6 +629,14 @@ impl Transport {
             }
         })), "play request").await?;
         drop(registration);
+        let (manifest_tx, mut manifests) = watch::channel(None);
+        let (selection_tx, selected) = watch::channel(None);
+        let pump = tokio::spawn(pump_dealer(
+            events,
+            uri.to_owned(),
+            manifest_tx.clone(),
+            selection_tx.clone(),
+        ));
         let resolved = tokio::time::timeout(Duration::from_secs(18), async {
             loop {
                 if let Some(value) = manifests.borrow_and_update().clone() {
@@ -646,8 +667,7 @@ impl Transport {
                 audio_quality: file["audio_quality"].as_str().map(str::to_owned),
             })
         });
-        let verification = dealer
-            .selected
+        let verification = selected
             .borrow()
             .as_ref()
             .filter(|selection| selection.file_id == file_id)
@@ -662,7 +682,12 @@ impl Transport {
             metadata: metadata(&resolved, uri),
             file_id,
             signed_url: OnceCell::new(),
-            dealer,
+            dealer: TrackDealer {
+                shared: dealer,
+                pump,
+                selections: selection_tx,
+                selected,
+            },
             reporting,
             verification,
         })
@@ -1101,99 +1126,92 @@ impl Transport {
         serde_json::from_slice(&bytes).map_err(|_| Error::Invalid(stage))
     }
 
-    async fn connect_dealer(
-        &self,
-        uri: &str,
-    ) -> Result<(Dealer, String, watch::Receiver<Option<Value>>)> {
-        let mut url =
-            Url::parse("wss://dealer.spotify.com/").map_err(|_| Error::Invalid("Dealer URL"))?;
-        url.query_pairs_mut()
-            .append_pair("access_token", &self.inner.access_token);
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| Error::Invalid("Dealer request"))?;
-        request.headers_mut().insert(
-            "origin",
-            HeaderValue::from_static("https://open.spotify.com"),
+    /// The dealer connection this transport shares across playback and remote
+    /// control. Opened on first use and reused for the transport's lifetime.
+    async fn shared_dealer(&self) -> Result<std::sync::Arc<crate::dealer::Dealer>> {
+        let mut slot = self.inner.dealer.lock().await;
+        if let Some(dealer) = slot.as_ref().filter(|dealer| dealer.running()) {
+            return Ok(dealer.clone());
+        }
+        if self.inner.expires_at <= now_ms()? {
+            return Err(Error::AuthorizationExpired);
+        }
+        let dealer = std::sync::Arc::new(
+            crate::dealer::Dealer::connect(&self.inner.access_token, &self.inner.user_agent)
+                .await?,
         );
-        request
-            .headers_mut()
-            .insert("user-agent", self.inner.user_agent.clone());
-        let mut config = WebSocketConfig::default();
-        config.max_message_size = Some(LIMIT);
-        let (socket, _) = tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio_tungstenite::connect_async_with_config(request, Some(config), false),
-        )
-        .await
-        .map_err(|_| Error::Timeout("Dealer connect"))?
-        .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => Error::Http {
-                stage: "Dealer connect",
-                status: response.status().as_u16(),
-            },
-            _ => Error::Network("Dealer connect"),
-        })?;
-        let (connection_tx, connection_rx) = oneshot::channel();
-        let (manifest_tx, manifest_rx) = watch::channel(None);
-        let (selected_tx, selected) = watch::channel(None);
-        let wanted = uri.to_owned();
-        let task = tokio::spawn(async move {
-            let (mut output, mut input) = socket.split();
-            let mut connection_tx = Some(connection_tx);
-            let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
-            heartbeat.tick().await;
-            loop {
-                tokio::select! {
-                    _ = heartbeat.tick() => {
-                        if output.send(Message::Text(json!({"type":"ping"}).to_string().into())).await.is_err() { break; }
-                    }
-                    incoming = input.next() => {
-                        let text = match incoming {
-                            Some(Ok(Message::Text(text))) => text,
-                            Some(Ok(Message::Ping(payload))) => {
-                                if output.send(Message::Pong(payload)).await.is_err() { break; }
-                                continue;
-                            }
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                            _ => continue,
-                        };
-                        let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
-                        if let Some(id) = value.pointer("/headers/Spotify-Connection-Id").or_else(|| value.pointer("/headers/x-spotify-connection-id")).and_then(Value::as_str)
-                            && let Some(sender) = connection_tx.take()
-                        {
-                            let _ = sender.send(id.to_owned());
-                        }
-                        let reply = match value["type"].as_str() {
-                            Some("ping") => Some(json!({"type":"pong"})),
-                            Some("request") => value["key"].as_str().map(|key| json!({"type":"reply","key":key,"payload":{"success":true}})),
-                            _ => None,
-                        };
-                        if let Some(reply) = reply
-                            && output.send(Message::Text(reply.to_string().into())).await.is_err()
-                        {
-                            break;
-                        }
-                        observe_dealer_payload(&value, &wanted, &manifest_tx, &selected_tx);
-                        if let Some(payloads) = value["payloads"].as_array() {
-                            for payload in payloads.iter().filter_map(Value::as_str) {
-                                if let Some(payload) = decode_payload(payload) {
-                                    observe_dealer_payload(&payload, &wanted, &manifest_tx, &selected_tx);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        let dealer = Dealer { task, selected };
-        let connection = tokio::time::timeout(Duration::from_secs(12), connection_rx)
-            .await
-            .map_err(|_| Error::Timeout("Dealer connection identity"))?
-            .map_err(|_| Error::DealerClosed)?;
-        Ok((dealer, connection, manifest_rx))
+        *slot = Some(dealer.clone());
+        Ok(dealer)
     }
+
+    /// Every dealer push from here on: play state machines for this device's own
+    /// commands, and the commands other Spotify apps send it.
+    pub async fn dealer_events(
+        &self,
+    ) -> Result<tokio::sync::broadcast::Receiver<crate::dealer::DealerMessage>> {
+        Ok(self.shared_dealer().await?.subscribe())
+    }
+
+    /// Registers this device with Spotify so remote apps can see and target it. Once
+    /// per transport; every play re-registers with the same connection anyway.
+    pub async fn register_presence(&self) -> Result<()> {
+        let mut done = self.inner.presence.lock().await;
+        if *done {
+            return Ok(());
+        }
+        let dealer = self.shared_dealer().await?;
+        let connection_id = wait_connection(&dealer).await?;
+        self.api(
+            Method::POST,
+            "/track-playback/v1/devices",
+            Some(register_device_body(&self.inner.device_id, &connection_id)),
+            "device registration",
+        )
+        .await?;
+        *done = true;
+        Ok(())
+    }
+}
+
+fn register_device_body(device: &str, connection_id: &str) -> Value {
+    json!({
+        "device": {
+            "brand":"spotify", "device_id":device, "device_type":"computer", "metadata":{},
+            "model":"web_player", "name":"Moosik", "is_group":false, "is_public":false,
+            "platform_identifier":PLATFORM,
+            "correlation_id":correlation(), "client_version":HARMONY,
+            "capabilities": {
+                "change_volume":true, "enable_play_token":true, "supports_file_media_type":true,
+                "play_token_lost_behavior":"pause", "disable_connect":false, "audio_podcasts":true,
+                "video_playback":false, "manifest_formats":["file_ids_mp4","file_ids_mp4_dual"],
+                "supports_preferred_media_type":true, "supports_playback_offsets":true, "supports_playback_speed":true
+            }
+        },
+        "connection_id":connection_id, "client_version":HARMONY, "volume":65535,
+        "outro_endcontent_snooping":false
+    })
+}
+
+/// The dealer assigns a connection id right after the socket opens; the registration
+/// and every command need it.
+async fn wait_connection(dealer: &crate::dealer::Dealer) -> Result<String> {
+    let mut connection = dealer.connection();
+    if let Some(id) = connection.borrow_and_update().clone() {
+        return Ok(id);
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            connection
+                .changed()
+                .await
+                .map_err(|_| Error::DealerClosed)?;
+            if let Some(id) = connection.borrow_and_update().clone() {
+                return Ok(id);
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::Timeout("Dealer connection identity"))?
 }
 
 fn valid_service_certificate(bytes: &[u8]) -> bool {
@@ -1680,29 +1698,6 @@ fn find_manifest<'a>(value: &'a Value, uri: &str, depth: usize) -> Option<&'a Va
     }
 }
 
-fn decode_payload(value: &str) -> Option<Value> {
-    if value.len() > LIMIT {
-        return None;
-    }
-    if value.trim_start().starts_with('{') {
-        return serde_json::from_str(value).ok();
-    }
-    let decoded = STANDARD.decode(value).ok()?;
-    let reader: Box<dyn Read> = if decoded.starts_with(&[31, 139]) {
-        Box::new(flate2::read::GzDecoder::new(decoded.as_slice()))
-    } else if decoded.first() == Some(&120) {
-        Box::new(flate2::read::ZlibDecoder::new(decoded.as_slice()))
-    } else {
-        Box::new(decoded.as_slice())
-    };
-    let mut bytes = Vec::new();
-    reader.take(LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > LIMIT {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
-}
-
 fn metadata(value: &Value, uri: &str) -> TrackMetadata {
     let metadata = &value["metadata"];
     let string = |key: &str| metadata[key].as_str().map(str::to_owned);
@@ -1840,6 +1835,8 @@ mod tests {
                 playback_registration: Mutex::new(0),
                 playback_session: "123456789".to_owned(),
                 verification_sequence: AtomicU64::new(0),
+                dealer: Mutex::new(None),
+                presence: Mutex::new(false),
             }),
         }
     }
@@ -1896,12 +1893,20 @@ mod tests {
             },
             file_id: file_id.to_owned(),
             signed_url: OnceCell::new(),
-            dealer: Dealer {
-                task: tokio::spawn(std::future::pending()),
-                selected: watch::channel(None).1,
-            },
+            dealer: test_dealer(),
             reporting: None,
             verification: None,
+        }
+    }
+
+    fn test_dealer() -> TrackDealer {
+        let shared = std::sync::Arc::new(crate::dealer::Dealer::detached());
+        let (selection_tx, selected) = watch::channel(None);
+        TrackDealer {
+            shared,
+            pump: tokio::spawn(std::future::pending()),
+            selections: selection_tx,
+            selected,
         }
     }
 

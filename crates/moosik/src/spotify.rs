@@ -726,7 +726,7 @@ fn shelf(section: moosik_spotify::Section) -> Shelf {
     }
 }
 
-fn track(metadata: TrackMetadata) -> Track {
+pub(crate) fn track(metadata: TrackMetadata) -> Track {
     Track {
         video_id: metadata.uri,
         title: metadata.title,
