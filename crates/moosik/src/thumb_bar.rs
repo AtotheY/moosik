@@ -59,28 +59,21 @@ pub(crate) struct State {
     pub liked: Option<bool>,
 }
 
-struct Icons {
-    like: HICON,
-    unlike: HICON,
-    previous: HICON,
-    play: HICON,
-    pause: HICON,
-    next: HICON,
+struct OwnedIcon(HICON);
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
 }
 
-impl Drop for Icons {
-    fn drop(&mut self) {
-        for icon in [
-            self.like,
-            self.unlike,
-            self.previous,
-            self.play,
-            self.pause,
-            self.next,
-        ] {
-            let _ = unsafe { DestroyIcon(icon) };
-        }
-    }
+struct Icons {
+    like: OwnedIcon,
+    unlike: OwnedIcon,
+    previous: OwnedIcon,
+    play: OwnedIcon,
+    pause: OwnedIcon,
+    next: OwnedIcon,
 }
 
 struct Bar {
@@ -191,20 +184,20 @@ impl Bar {
 
 fn buttons(icons: &Icons, state: State) -> [THUMBBUTTON; 4] {
     let (play_icon, play_tip) = if state.playing {
-        (icons.pause, "Pause")
+        (icons.pause.0, "Pause")
     } else {
-        (icons.play, "Play")
+        (icons.play.0, "Play")
     };
     let (like_icon, like_tip) = if state.liked == Some(true) {
-        (icons.unlike, "Remove from Liked Songs")
+        (icons.unlike.0, "Remove from Liked Songs")
     } else {
-        (icons.like, "Add to Liked Songs")
+        (icons.like.0, "Add to Liked Songs")
     };
     [
         button(LIKE, like_icon, like_tip, state.liked.is_some()),
-        button(PREVIOUS, icons.previous, "Previous", state.can_previous),
+        button(PREVIOUS, icons.previous.0, "Previous", state.can_previous),
         button(PLAY_PAUSE, play_icon, play_tip, true),
-        button(NEXT, icons.next, "Next", state.can_next),
+        button(NEXT, icons.next.0, "Next", state.can_next),
     ]
 }
 
@@ -226,6 +219,7 @@ impl Icons {
     fn render(size: u32, light: bool) -> Option<Self> {
         let color = if light { [0x1f, 0x1f, 0x1f] } else { [0xff; 3] };
         let one = |svg| icon(svg, size, color);
+        // Each handle is owned as soon as it exists, so a later failure frees the earlier ones.
         Some(Self {
             like: one(HEART)?,
             unlike: one(HEART_FILLED)?,
@@ -238,7 +232,7 @@ impl Icons {
 }
 
 /// One single-color icon at `size` pixels, from a Lucide SVG.
-fn icon(svg: &[u8], size: u32, [r, g, b]: [u8; 3]) -> Option<HICON> {
+fn icon(svg: &[u8], size: u32, [r, g, b]: [u8; 3]) -> Option<OwnedIcon> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
@@ -268,6 +262,7 @@ fn icon(svg: &[u8], size: u32, [r, g, b]: [u8; 3]) -> Option<HICON> {
     }
     .inspect_err(|error| tracing::debug!(%error, "thumb bar: could not create an icon"))
     .ok()
+    .map(OwnedIcon)
 }
 
 /// Whether the taskbar, and with it the preview flyout, uses the light theme.

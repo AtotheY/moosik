@@ -3223,8 +3223,9 @@ impl App {
             match click {
                 crate::thumb_bar::Click::Media(event) => events.push(event),
                 crate::thumb_bar::Click::Like => {
-                    if let Some(track) = self.now.track.clone() {
-                        let liked = self.playlist_picker.is_liked(&track);
+                    if let Some(liked) = self.taskbar_liked()
+                        && let Some(track) = self.now.track.clone()
+                    {
                         self.row_action(ui::player_bar::toggle_like(&track, liked));
                     }
                 }
@@ -3271,6 +3272,23 @@ impl App {
         }
     }
 
+    /// Whether the current track is liked, for the taskbar's Like button. `None` disables it:
+    /// no track, a local file, or a Spotify track whose membership has not loaded yet.
+    #[cfg(target_os = "windows")]
+    fn taskbar_liked(&mut self) -> Option<bool> {
+        let track = self.now.track.as_ref()?;
+        match track.provider() {
+            crate::model::Provider::Local => None,
+            crate::model::Provider::YouTubeMusic => Some(self.playlist_picker.is_liked(track)),
+            crate::model::Provider::Spotify => {
+                self.liked_music.spotify_liked(&track.video_id).or_else(|| {
+                    self.playlist_picker
+                        .known_spotify_liked(track, &self.backend)
+                })
+            }
+        }
+    }
+
     /// Publish the transport to the OS widget. Once a frame is fine — `playwire` diffs, so an
     /// unchanged snapshot costs almost nothing.
     fn read_player_state(&self) -> crate::player::PlayerState {
@@ -3292,11 +3310,7 @@ impl App {
                 playing: self.playback_started && !state.paused,
                 can_previous: self.q.current().is_some(),
                 can_next: !self.q.is_empty(),
-                liked: self
-                    .now
-                    .track
-                    .as_ref()
-                    .map(|track| self.playlist_picker.is_liked(track)),
+                liked: self.taskbar_liked(),
             },
             self.ctx.pixels_per_point(),
         );

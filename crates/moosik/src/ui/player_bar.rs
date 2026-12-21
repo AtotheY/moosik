@@ -67,6 +67,35 @@ impl PlaylistPicker {
         }
     }
 
+    /// A Spotify track's like state once it is known: from a toggle made here or from its loaded
+    /// playlists. Its membership is requested the first time, and `None` until it arrives.
+    pub(crate) fn known_spotify_liked(
+        &mut self,
+        track: &Track,
+        backend: &crate::backend::Backend,
+    ) -> Option<bool> {
+        if self.track_id.as_deref() != Some(track.video_id.as_str()) {
+            self.track_id = Some(track.video_id.clone());
+            self.choices = None;
+            self.liked_override = None;
+            self.loading = false;
+        }
+        if let Some(liked) = self.liked_override {
+            return Some(liked);
+        }
+        match &self.choices {
+            Some(Ok(choices)) => choices.liked,
+            Some(Err(_)) => None,
+            None => {
+                if !self.loading {
+                    self.loading = true;
+                    backend.fetch_editable_playlists(Provider::Spotify, track.video_id.clone());
+                }
+                None
+            }
+        }
+    }
+
     pub(crate) fn is_liked(&self, track: &Track) -> bool {
         if self.track_id.as_deref() == Some(&track.video_id)
             && let Some(liked) = self.liked_override
