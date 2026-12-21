@@ -2214,6 +2214,8 @@ impl App {
         let hwnd = window_hwnd(cc);
         #[cfg(target_os = "windows")]
         crate::tray::set_player_window(hwnd);
+        #[cfg(target_os = "windows")]
+        crate::thumb_bar::attach(&cc.egui_ctx, hwnd);
         let media = crate::media::Media::new(cc.egui_ctx.clone(), hwnd);
         // libmpv is initialised on the first play, not here — see `Player`.
         let mut player = Player::new();
@@ -3210,10 +3212,24 @@ impl App {
     /// Drain and act on whatever the OS media service sent — a media key, the shell widget, or
     /// another MPRIS client. Events arrive on a backend thread and are queued by `media.rs`.
     fn poll_media(&mut self, ctx: &egui::Context) {
-        let events = match self.media.as_ref() {
-            Some(media) => media.drain(),
-            None => return,
-        };
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut events = self
+            .media
+            .as_ref()
+            .map(|media| media.drain())
+            .unwrap_or_default();
+        #[cfg(target_os = "windows")]
+        for click in crate::thumb_bar::drain() {
+            match click {
+                crate::thumb_bar::Click::Media(event) => events.push(event),
+                crate::thumb_bar::Click::Like => {
+                    if let Some(track) = self.now.track.clone() {
+                        let liked = self.playlist_picker.is_liked(&track);
+                        self.row_action(ui::player_bar::toggle_like(&track, liked));
+                    }
+                }
+            }
+        }
         for event in events {
             match event {
                 playwire::Event::Play => self.set_media_paused(false),
@@ -3270,6 +3286,20 @@ impl App {
         } else {
             self.q.resume_here().unwrap_or(state.position)
         };
+        #[cfg(target_os = "windows")]
+        crate::thumb_bar::set_state(
+            crate::thumb_bar::State {
+                playing: self.playback_started && !state.paused,
+                can_previous: self.q.current().is_some(),
+                can_next: !self.q.is_empty(),
+                liked: self
+                    .now
+                    .track
+                    .as_ref()
+                    .map(|track| self.playlist_picker.is_liked(track)),
+            },
+            self.ctx.pixels_per_point(),
+        );
         let Some(media) = self.media.as_mut() else {
             return;
         };

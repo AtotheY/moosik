@@ -82,6 +82,8 @@ pub mod spotify_drm_child;
 pub mod spotify_web_login;
 pub mod stats;
 pub mod theme;
+#[cfg(target_os = "windows")]
+mod thumb_bar;
 pub mod tray;
 mod trusted_requests;
 pub mod ui;

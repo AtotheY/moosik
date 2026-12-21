@@ -67,7 +67,7 @@ impl PlaylistPicker {
         }
     }
 
-    fn is_liked(&self, track: &Track) -> bool {
+    pub(crate) fn is_liked(&self, track: &Track) -> bool {
         if self.track_id.as_deref() == Some(&track.video_id)
             && let Some(liked) = self.liked_override
         {
@@ -87,6 +87,25 @@ impl PlaylistPicker {
             || self
                 .choices_for(&track.video_id)
                 .is_some_and(|choices| choices.playlists.iter().any(|(_, saved)| *saved))
+    }
+}
+
+/// Add `track` to Liked Songs, or take it out when `liked`.
+pub(crate) fn toggle_like(track: &Track, liked: bool) -> RowAction {
+    if track.is_spotify() {
+        RowAction::SetSpotifyLiked {
+            track: track.clone(),
+            liked: !liked,
+        }
+    } else {
+        RowAction::Rate {
+            video_id: track.video_id.clone(),
+            status: if liked {
+                LikeStatus::Indifferent
+            } else {
+                LikeStatus::Like
+            },
+        }
     }
 }
 
@@ -155,21 +174,7 @@ fn playlist_popup(app: &mut App, ui: &egui::Ui, button: &egui::Response) {
                     "Add to Liked Songs"
                 });
                 if save.clicked() {
-                    action = Some(if track.is_spotify() {
-                        RowAction::SetSpotifyLiked {
-                            track: track.clone(),
-                            liked: !liked,
-                        }
-                    } else {
-                        RowAction::Rate {
-                            video_id: track.video_id.clone(),
-                            status: if liked {
-                                LikeStatus::Indifferent
-                            } else {
-                                LikeStatus::Like
-                            },
-                        }
-                    });
+                    action = Some(toggle_like(track, liked));
                 }
             }
             match picker.choices_for(&track.video_id) {
