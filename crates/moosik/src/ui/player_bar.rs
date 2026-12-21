@@ -69,6 +69,7 @@ impl PlaylistPicker {
 
     /// A Spotify track's like state once it is known: from a toggle made here or from its loaded
     /// playlists. Its membership is requested the first time, and `None` until it arrives.
+    #[cfg(target_os = "windows")]
     pub(crate) fn known_spotify_liked(
         &mut self,
         track: &Track,
