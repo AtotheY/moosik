@@ -29,7 +29,8 @@ pub struct DealerMessage {
 pub(crate) struct Dealer {
     task: JoinHandle<()>,
     connection: tokio::sync::watch::Receiver<Option<String>>,
-    events: tokio::sync::broadcast::Sender<DealerMessage>,
+    /// Only the socket task holds the sender, so its end closes every subscriber.
+    events: tokio::sync::broadcast::WeakSender<DealerMessage>,
 }
 
 impl Dealer {
@@ -39,12 +40,12 @@ impl Dealer {
         Self {
             task: tokio::spawn(std::future::pending()),
             connection: tokio::sync::watch::channel(None).1,
-            events: tokio::sync::broadcast::channel(1).0,
+            events: tokio::sync::broadcast::channel(1).0.downgrade(),
         }
     }
 
-    /// Opens the dealer connection and keeps it alive, re-dialing after any drop.
-    /// The token lives as long as the [`crate::Transport`] that owns this dealer.
+    /// Opens the dealer connection. When the socket drops, subscribers see their channel
+    /// close and the owning [`crate::Transport`] dials a new one on next use.
     pub(crate) async fn connect(access_token: &str, user_agent: &HeaderValue) -> Result<Self> {
         let mut url = url::Url::parse("wss://dealer.spotify.com/")
             .map_err(|_| Error::Invalid("Dealer URL"))?;
@@ -78,11 +79,12 @@ impl Dealer {
         })?;
         let (connection_tx, connection) = tokio::sync::watch::channel(None);
         let (events, _) = tokio::sync::broadcast::channel(256);
-        let task = tokio::spawn(pushes(socket, connection_tx, events.clone()));
+        let weak = events.downgrade();
+        let task = tokio::spawn(pushes(socket, connection_tx, events));
         Ok(Self {
             task,
             connection,
-            events,
+            events: weak,
         })
     }
 
@@ -91,9 +93,13 @@ impl Dealer {
         self.connection.clone()
     }
 
-    /// Every decoded push from here on.
+    /// Every decoded push from here on. Closes when the socket does, at once if it
+    /// already has.
     pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<DealerMessage> {
-        self.events.subscribe()
+        match self.events.upgrade() {
+            Some(events) => events.subscribe(),
+            None => tokio::sync::broadcast::channel(1).1,
+        }
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -278,6 +284,35 @@ mod tests {
         let frame = format!(r#"{{"payloads":["{gzipped}"],"type":"message","uri":"hm://x"}}"#);
         handle_frame(&frame, &tx, &events);
         assert_eq!(reader.try_recv().unwrap().payload["b"], 2);
+    }
+
+    #[tokio::test]
+    async fn subscribers_see_the_socket_close() {
+        let (events, _) = tokio::sync::broadcast::channel::<DealerMessage>(4);
+        let weak = events.downgrade();
+        let (connection_tx, connection) = tokio::sync::watch::channel(None);
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = end_rx.await;
+            drop((events, connection_tx));
+        });
+        let dealer = Dealer {
+            task,
+            connection,
+            events: weak,
+        };
+        let mut before = dealer.subscribe();
+        end_tx.send(()).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), before.recv()).await;
+        assert!(matches!(
+            closed,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        ));
+        let mut after = dealer.subscribe();
+        assert!(matches!(
+            after.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]

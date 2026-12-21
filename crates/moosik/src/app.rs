@@ -1794,6 +1794,8 @@ pub struct App {
     pub(crate) q: PlayQueue,
     /// Set once we have asked mpv to play, so we can tell "not started yet" from "track ended".
     pub(crate) playback_started: bool,
+    /// A pause asked for while the track was still loading, applied once it starts.
+    pause_on_start: bool,
     spotify_pause: SpotifyPause,
     /// Distinguishes a finished track from an attempt that never produced audio; see [`StallGuard`].
     stall: StallGuard,
@@ -2400,6 +2402,7 @@ impl App {
             now: NowPlaying::default(),
             q: PlayQueue::new(rng_seed()),
             playback_started: false,
+            pause_on_start: false,
             spotify_pause: SpotifyPause::None,
             stall: StallGuard::default(),
             play_generation: 0,
@@ -4084,6 +4087,7 @@ impl App {
         volume: f64,
         start_at: Option<f64>,
     ) -> u64 {
+        self.pause_on_start = false;
         self.captions = Default::default();
         if let Some(player) = &self.player {
             player.hide_captions();
@@ -4198,7 +4202,11 @@ impl App {
             autoplay.advance_after = None;
         }
         if !self.playback_started {
-            if !paused && !self.now.resolving {
+            if self.now.resolving {
+                // Held until the track starts. A resume while loading does not cancel it:
+                // Spotify echoes Moosik's own play of the track back as one.
+                self.pause_on_start |= paused;
+            } else if !paused {
                 self.toggle_playback();
             }
             return;
@@ -4215,9 +4223,10 @@ impl App {
     /// A control another Spotify app sent this device: pause/resume, seek, volume, or
     /// a play request. A play request for the track already playing just applies the
     /// requested pause state and position; anything else is a song request and takes
-    /// over the queue, the way a play from the Spotify app would.
-    fn apply_spotify_remote(&mut self, command: moosik_spotify::RemoteCommand) {
-        if !crate::spotify::is_signed_in() {
+    /// over the queue, the way a play from the Spotify app would. A command that arrived
+    /// for an account since signed out of is dropped.
+    fn apply_spotify_remote(&mut self, command: moosik_spotify::RemoteCommand, account: u64) {
+        if !crate::spotify::is_signed_in() || account != crate::spotify::account() {
             return;
         }
         match command {
@@ -4251,10 +4260,15 @@ impl App {
                     }
                     return;
                 }
-                self.start_from(vec![track], 0);
-                if paused {
-                    self.set_media_paused(true);
-                }
+                self.choose_personal_playback();
+                let tracks = vec![track];
+                let radio = Radio::pending(&tracks);
+                self.replace_queue(tracks, 0, radio);
+                self.spotify_pause = SpotifyPause::None;
+                self.q
+                    .set_resume(start.filter(|start| *start > 0.0).map(|start| (0, start)));
+                self.play_index_restore(0);
+                self.pause_on_start = paused;
             }
         }
     }
@@ -6404,7 +6418,9 @@ impl App {
                 Event::DownloadProgress { video_id, percent } => {
                     self.download_progress.insert(video_id, percent);
                 }
-                Event::SpotifyRemote(command) => self.apply_spotify_remote(command),
+                Event::SpotifyRemote { command, account } => {
+                    self.apply_spotify_remote(command, account);
+                }
                 Event::DownloadDone {
                     video_id,
                     path,
@@ -7435,6 +7451,9 @@ impl App {
                         playlist_playing: self.now.playlist_playing.clone(),
                     };
                     self.playback_started = true;
+                    if std::mem::take(&mut self.pause_on_start) {
+                        self.set_media_paused(true);
+                    }
                     if self.play_is_video {
                         // A viewer may have changed volume while yt-dlp was resolving.
                         self.set_user_volume(if self.muted { 0.0 } else { self.last_volume });

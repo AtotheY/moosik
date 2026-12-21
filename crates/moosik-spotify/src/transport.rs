@@ -48,7 +48,7 @@ struct Inner {
     playback_session: String,
     verification_sequence: AtomicU64,
     dealer: Mutex<Option<std::sync::Arc<crate::dealer::Dealer>>>,
-    presence: Mutex<bool>,
+    presence: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -502,7 +502,7 @@ impl Transport {
                 playback_session: now_ms()?.to_string(),
                 verification_sequence: AtomicU64::new(0),
                 dealer: Mutex::new(None),
-                presence: Mutex::new(false),
+                presence: Mutex::new(None),
             }),
         })
     }
@@ -629,14 +629,21 @@ impl Transport {
             }
         })), "play request").await?;
         drop(registration);
+        *self.inner.presence.lock().await = Some(connection_id);
         let (manifest_tx, mut manifests) = watch::channel(None);
         let (selection_tx, selected) = watch::channel(None);
         let pump = tokio::spawn(pump_dealer(
             events,
             uri.to_owned(),
-            manifest_tx.clone(),
+            manifest_tx,
             selection_tx.clone(),
         ));
+        let track_dealer = TrackDealer {
+            shared: dealer,
+            pump,
+            selections: selection_tx,
+            selected,
+        };
         let resolved = tokio::time::timeout(Duration::from_secs(18), async {
             loop {
                 if let Some(value) = manifests.borrow_and_update().clone() {
@@ -667,7 +674,8 @@ impl Transport {
                 audio_quality: file["audio_quality"].as_str().map(str::to_owned),
             })
         });
-        let verification = selected
+        let verification = track_dealer
+            .selected
             .borrow()
             .as_ref()
             .filter(|selection| selection.file_id == file_id)
@@ -682,12 +690,7 @@ impl Transport {
             metadata: metadata(&resolved, uri),
             file_id,
             signed_url: OnceCell::new(),
-            dealer: TrackDealer {
-                shared: dealer,
-                pump,
-                selections: selection_tx,
-                selected,
-            },
+            dealer: track_dealer,
             reporting,
             verification,
         })
@@ -1127,7 +1130,8 @@ impl Transport {
     }
 
     /// The dealer connection this transport shares across playback and remote
-    /// control. Opened on first use and reused for the transport's lifetime.
+    /// control. Opened on first use, reused while it stays up, and dialed again after
+    /// it drops.
     async fn shared_dealer(&self) -> Result<std::sync::Arc<crate::dealer::Dealer>> {
         let mut slot = self.inner.dealer.lock().await;
         if let Some(dealer) = slot.as_ref().filter(|dealer| dealer.running()) {
@@ -1153,14 +1157,15 @@ impl Transport {
     }
 
     /// Registers this device with Spotify so remote apps can see and target it. Once
-    /// per transport; every play re-registers with the same connection anyway.
+    /// per dealer connection: a reconnect needs a new registration, and a play already
+    /// registers the connection it uses.
     pub async fn register_presence(&self) -> Result<()> {
-        let mut done = self.inner.presence.lock().await;
-        if *done {
-            return Ok(());
-        }
+        let mut registered = self.inner.presence.lock().await;
         let dealer = self.shared_dealer().await?;
         let connection_id = wait_connection(&dealer).await?;
+        if registered.as_deref() == Some(connection_id.as_str()) {
+            return Ok(());
+        }
         self.api(
             Method::POST,
             "/track-playback/v1/devices",
@@ -1168,7 +1173,7 @@ impl Transport {
             "device registration",
         )
         .await?;
-        *done = true;
+        *registered = Some(connection_id);
         Ok(())
     }
 }
@@ -1836,7 +1841,7 @@ mod tests {
                 playback_session: "123456789".to_owned(),
                 verification_sequence: AtomicU64::new(0),
                 dealer: Mutex::new(None),
-                presence: Mutex::new(false),
+                presence: Mutex::new(None),
             }),
         }
     }
