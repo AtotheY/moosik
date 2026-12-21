@@ -67,7 +67,37 @@ impl PlaylistPicker {
         }
     }
 
-    fn is_liked(&self, track: &Track) -> bool {
+    /// A Spotify track's like state once it is known: from a toggle made here or from its loaded
+    /// playlists. Its membership is requested the first time, and `None` until it arrives.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn known_spotify_liked(
+        &mut self,
+        track: &Track,
+        backend: &crate::backend::Backend,
+    ) -> Option<bool> {
+        if self.track_id.as_deref() != Some(track.video_id.as_str()) {
+            self.track_id = Some(track.video_id.clone());
+            self.choices = None;
+            self.liked_override = None;
+            self.loading = false;
+        }
+        if let Some(liked) = self.liked_override {
+            return Some(liked);
+        }
+        match &self.choices {
+            Some(Ok(choices)) => choices.liked,
+            Some(Err(_)) => None,
+            None => {
+                if !self.loading {
+                    self.loading = true;
+                    backend.fetch_editable_playlists(Provider::Spotify, track.video_id.clone());
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn is_liked(&self, track: &Track) -> bool {
         if self.track_id.as_deref() == Some(&track.video_id)
             && let Some(liked) = self.liked_override
         {
@@ -87,6 +117,25 @@ impl PlaylistPicker {
             || self
                 .choices_for(&track.video_id)
                 .is_some_and(|choices| choices.playlists.iter().any(|(_, saved)| *saved))
+    }
+}
+
+/// Add `track` to Liked Songs, or take it out when `liked`.
+pub(crate) fn toggle_like(track: &Track, liked: bool) -> RowAction {
+    if track.is_spotify() {
+        RowAction::SetSpotifyLiked {
+            track: track.clone(),
+            liked: !liked,
+        }
+    } else {
+        RowAction::Rate {
+            video_id: track.video_id.clone(),
+            status: if liked {
+                LikeStatus::Indifferent
+            } else {
+                LikeStatus::Like
+            },
+        }
     }
 }
 
@@ -155,21 +204,7 @@ fn playlist_popup(app: &mut App, ui: &egui::Ui, button: &egui::Response) {
                     "Add to Liked Songs"
                 });
                 if save.clicked() {
-                    action = Some(if track.is_spotify() {
-                        RowAction::SetSpotifyLiked {
-                            track: track.clone(),
-                            liked: !liked,
-                        }
-                    } else {
-                        RowAction::Rate {
-                            video_id: track.video_id.clone(),
-                            status: if liked {
-                                LikeStatus::Indifferent
-                            } else {
-                                LikeStatus::Like
-                            },
-                        }
-                    });
+                    action = Some(toggle_like(track, liked));
                 }
             }
             match picker.choices_for(&track.video_id) {

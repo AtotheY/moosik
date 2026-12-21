@@ -119,7 +119,10 @@ tray-icon = { version = "0.25.0", default-features = false }
 # GNU target links the loader dynamically, so `WebView2Loader.dll` ships next to the exe the same
 # way `libmpv-2.dll` already does.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
-windows = { version = "=0.62.2", features = ["Win32_Storage_FileSystem", "Win32_Storage_EnhancedStorage", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Storage_EnhancedStorage", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+# The taskbar preview's transport buttons (`thumb_bar.rs`), drawn from the same Lucide SVGs.
+# Already built for egui_extras' SVG loader.
+resvg = { version = "0.45.1", default-features = false }
 wry = "0.57"
 tao = "0.37"
 # `-System_Registry`/`-Security` are `autostart`'s per-user `Run` key; `-UI_Shell` /
