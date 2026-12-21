@@ -1,6 +1,9 @@
 mod artwork;
 mod browse;
+mod dealer;
 mod model;
+mod proto;
+mod remote;
 mod transport;
 mod verification;
 mod web_auth;
@@ -11,7 +14,9 @@ pub use browse::{
     LibrarySection, Page, Playlist, PlaylistSummary, SearchKind, Section, library_start_cursor,
     resource_uri,
 };
+pub use dealer::DealerMessage;
 pub use model::AccountProfile;
+pub use remote::{RemoteCommand, commands as remote_commands, is_command_uri};
 
 pub use transport::{
     PlaybackReport, PlaybackReportKind, PlaybackTimeline, PreparedTrack, RangeData, TrackMetadata,

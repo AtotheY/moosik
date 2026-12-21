@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use moosik_spotify::{
     CatalogItem, CatalogTrack, PlaylistSummary, TrackMetadata, Transport, WebSession,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::model::{
     AccountProfile, Album, AlbumRef, Artist, ArtistActions, ArtistLink, ArtistRef, ChartTrend,
@@ -25,6 +28,31 @@ struct Cached {
 static TRANSPORT: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
 static SIGN_IN: Mutex<()> = Mutex::const_new(());
 static SIGN_IN_STATUS: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+static ACCOUNT: AtomicU64 = AtomicU64::new(0);
+static TRANSPORT_CHANGES: OnceLock<watch::Sender<u64>> = OnceLock::new();
+
+/// Changes with every sign-in and sign-out, so work started for one account can tell
+/// it no longer applies.
+pub(crate) fn account() -> u64 {
+    ACCOUNT.load(Ordering::SeqCst)
+}
+
+/// Fires whenever the cached transport is replaced: a sign-in, a sign-out, or a token
+/// refresh. Subscribe before calling [`transport`] to not miss one.
+pub(crate) fn transport_changes() -> watch::Receiver<u64> {
+    transport_changes_sender().subscribe()
+}
+
+fn transport_changes_sender() -> &'static watch::Sender<u64> {
+    TRANSPORT_CHANGES.get_or_init(|| watch::Sender::new(0))
+}
+
+fn transport_replaced(account_changed: bool) {
+    if account_changed {
+        ACCOUNT.fetch_add(1, Ordering::SeqCst);
+    }
+    transport_changes_sender().send_modify(|count| *count = count.wrapping_add(1));
+}
 
 fn session_path() -> Result<PathBuf> {
     crate::profile_dirs()
@@ -96,6 +124,7 @@ pub async fn sign_in() -> Result<()> {
     let session = moosik_spotify::web_session(&cookie, previous.as_ref()).await?;
     save(&session)?;
     *cached = None;
+    transport_replaced(true);
     Ok(())
 }
 
@@ -112,6 +141,7 @@ pub async fn sign_out() -> Result<()> {
     }
     *SIGN_IN_STATUS.lock().unwrap() = Some((Instant::now(), false));
     *cached = None;
+    transport_replaced(true);
     Ok(())
 }
 
@@ -160,6 +190,7 @@ async fn transport_after(rejected: Option<&Transport>) -> Result<Transport> {
         transport: transport.clone(),
         expires_at,
     });
+    transport_replaced(false);
     Ok(transport)
 }
 
@@ -726,7 +757,7 @@ fn shelf(section: moosik_spotify::Section) -> Shelf {
     }
 }
 
-fn track(metadata: TrackMetadata) -> Track {
+pub(crate) fn track(metadata: TrackMetadata) -> Track {
     Track {
         video_id: metadata.uri,
         title: metadata.title,

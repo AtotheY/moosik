@@ -140,6 +140,13 @@ pub enum Event {
         video_id: String,
         percent: f32,
     },
+    /// A control another Spotify app sent this device: pause, seek, volume, or a play
+    /// request for a specific track. `account` is [`crate::spotify::account`] when it
+    /// arrived.
+    SpotifyRemote {
+        command: moosik_spotify::RemoteCommand,
+        account: u64,
+    },
     DownloadDone {
         video_id: String,
         path: std::path::PathBuf,
@@ -617,6 +624,16 @@ pub enum Event {
     ImageReady(Box<images::Loaded>),
     /// The URL and the size that was asked for — the cache keys on both.
     ImageFailed(Arc<str>, u32, bool),
+}
+
+/// Why one run of the Spotify remote listener ended.
+enum RemoteEnd {
+    /// The transport was replaced: start over on the new one now.
+    Replaced,
+    /// The connection dropped after it was up.
+    Dropped,
+    /// No transport, connection or registration.
+    Failed,
 }
 
 impl Event {
@@ -1527,6 +1544,8 @@ impl Backend {
 
         let (tx, rx) = channel();
 
+        Self::spawn_spotify_remote(&rt, tx.clone(), ctx.clone());
+
         let api = Arc::new(Api::new()?);
         // One pool for the guest `player` requests and the stream ranges after them, kept warm
         // between tracks: a new connection to the stream host costs ~1.3 s before the first byte,
@@ -1593,6 +1612,91 @@ impl Backend {
         }
     }
 
+    /// Listens for Spotify's remote control for the whole app's life: register this device
+    /// so other Spotify apps can see and target it, then forward every control command to
+    /// the app. It starts over on the current transport whenever that is replaced (a
+    /// sign-in, a sign-out, a token refresh) and soon after the connection drops, and backs
+    /// off while it cannot connect or register.
+    fn spawn_spotify_remote(rt: &tokio::runtime::Runtime, tx: Sender<Event>, ctx: egui::Context) {
+        const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+        const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+        rt.spawn(async move {
+            let mut retry = RETRY;
+            loop {
+                let mut changes = crate::spotify::transport_changes();
+                let account = crate::spotify::account();
+                let delay =
+                    match Self::listen_spotify_remote(&tx, &ctx, &mut changes, account).await {
+                        RemoteEnd::Replaced => {
+                            retry = RETRY;
+                            continue;
+                        }
+                        RemoteEnd::Dropped => {
+                            retry = RETRY;
+                            RETRY
+                        }
+                        RemoteEnd::Failed => {
+                            let delay = retry;
+                            retry = (retry * 2).min(RETRY_MAX);
+                            delay
+                        }
+                    };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = changes.changed() => retry = RETRY,
+                }
+            }
+        });
+    }
+
+    /// One run of the remote listener on the current transport, until it is replaced or its
+    /// connection drops. Each command carries the account it arrived for.
+    async fn listen_spotify_remote(
+        tx: &Sender<Event>,
+        ctx: &egui::Context,
+        changes: &mut tokio::sync::watch::Receiver<u64>,
+        account: u64,
+    ) -> RemoteEnd {
+        let Ok(transport) = crate::spotify::transport().await else {
+            return RemoteEnd::Failed;
+        };
+        let mut events = match transport.dealer_events().await {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "Spotify remote channel unavailable"
+                );
+                return RemoteEnd::Failed;
+            }
+        };
+        if let Err(error) = transport.register_presence().await {
+            tracing::debug!(
+                error = %format!("{error:#}"),
+                "Spotify presence registration failed"
+            );
+            return RemoteEnd::Failed;
+        }
+        loop {
+            tokio::select! {
+                _ = changes.changed() => return RemoteEnd::Replaced,
+                event = events.recv() => match event {
+                    Ok(message) => {
+                        if !moosik_spotify::is_command_uri(&message.uri) {
+                            continue;
+                        }
+                        for command in moosik_spotify::remote_commands(&message.payload) {
+                            Backend::emit(tx, ctx, Event::SpotifyRemote { command, account });
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return RemoteEnd::Dropped;
+                    }
+                },
+            }
+        }
+    }
     /// Download one track to `~/Music/moosik`, reporting progress, then write its tags and cover.
     /// Completion carries the `Track` back so the app can add it to the index.
     pub fn download_track(&self, track: Track, format: &'static str) {
