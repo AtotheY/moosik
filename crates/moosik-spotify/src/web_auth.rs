@@ -11,7 +11,7 @@ use crate::{Error, Result, http_client, now_ms, random_device_id};
 pub const WEB_CLIENT_ID: &str = "d8a5ed958d274c2e8ee717e6a4b0971d";
 const APP_VERSION: &str = "1.3.5.316.gd873ee9db135";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
-const PARAMETERS_URL: &str = "https://api.github.com/gists/22ed9c6ba463899e933427f7de1f0eef";
+const PARAMETERS_URL: &str = "https://gist.githubusercontent.com/sonic-liberation/22ed9c6ba463899e933427f7de1f0eef/raw/nuances.json";
 const JSON_LIMIT: usize = 64 * 1024;
 const TOKEN_LIMIT: usize = 16 * 1024;
 const EARLY_REFRESH_MS: u64 = 60_000;
@@ -250,15 +250,18 @@ async fn bounded_body(mut response: Response, stage: &'static str) -> Result<Vec
 
 fn parse_parameters(value: &Value) -> Result<Parameters> {
     let file = &value["files"]["nuances.json"];
-    if file["truncated"].as_bool() == Some(true) {
-        return Err(Error::Invalid("web token parameters"));
-    }
-    let content = file["content"]
-        .as_str()
-        .filter(|content| content.len() <= 16 * 1024)
-        .ok_or(Error::Invalid("web token parameters"))?;
-    let parameters: Value =
-        serde_json::from_str(content).map_err(|_| Error::Invalid("web token parameters"))?;
+    let parameters = if file.is_null() {
+        value.clone()
+    } else {
+        if file["truncated"].as_bool() == Some(true) {
+            return Err(Error::Invalid("web token parameters"));
+        }
+        let content = file["content"]
+            .as_str()
+            .filter(|content| content.len() <= 16 * 1024)
+            .ok_or(Error::Invalid("web token parameters"))?;
+        serde_json::from_str(content).map_err(|_| Error::Invalid("web token parameters"))?
+    };
     let entries = parameters
         .as_array()
         .filter(|entries| !entries.is_empty() && entries.len() <= 32)
@@ -375,6 +378,16 @@ mod tests {
             parse_parameters(&json!({"files":{"nuances.json":{"content":"[]","truncated":true}}}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn raw_gist_contents_parse_directly() {
+        let raw = json!([{"v":61,"s":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}]);
+        let parsed = parse_parameters(&raw).unwrap();
+        assert_eq!(parsed.version, 61);
+        assert_eq!(parsed.secret, b"12345678901234567890");
+        assert!(parse_parameters(&json!([])).is_err());
+        assert!(parse_parameters(&json!({"v":61})).is_err());
     }
 
     #[test]
