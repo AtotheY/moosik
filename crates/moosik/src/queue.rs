@@ -30,6 +30,8 @@ pub(crate) const MAX_PLAYED_PREFIX: usize = 200;
 /// songs, not the whole session. The entries are `(index, queue length)`, cheap, because the songs
 /// themselves are still in the queue; only the autoplay tail added since needs dropping.
 const PLAY_HISTORY: usize = 12;
+/// How many of the songs to come Spotify is told about with each play.
+const SPOTIFY_UPCOMING: usize = 30;
 /// How many replaced queues are kept for Previous to bring back, so starting an album does not
 /// erase the playlist you were in.
 const QUEUE_HISTORY: usize = 5;
@@ -273,6 +275,31 @@ impl PlayQueue {
             .take(20)
             .map(|track| track.video_id.clone())
             .collect()
+    }
+
+    /// The Spotify tracks still to come, in play order, for Spotify's own Next to follow.
+    pub(crate) fn upcoming_spotify_tracks(
+        &self,
+        repeat: RepeatMode,
+        chosen: Chosen,
+    ) -> Vec<String> {
+        self.upcoming(repeat, chosen)
+            .into_iter()
+            .filter_map(|index| self.get(index))
+            .filter(|track| track.is_spotify())
+            .take(SPOTIFY_UPCOMING)
+            .map(|track| track.video_id.clone())
+            .collect()
+    }
+
+    /// Where `id` is in the queue: the first place it is still to play, or else the last
+    /// place it is at all.
+    pub(crate) fn find(&self, id: &str, repeat: RepeatMode, chosen: Chosen) -> Option<usize> {
+        let is_track = |index: usize| self.tracks[index].video_id == id;
+        self.upcoming(repeat, chosen)
+            .into_iter()
+            .find(|&index| is_track(index))
+            .or_else(|| (0..self.tracks.len()).rev().find(|&index| is_track(index)))
     }
 
     pub(crate) fn is_shuffled(&self) -> bool {
@@ -1189,6 +1216,42 @@ mod tests {
         }
         assert!(q.rewind().is_none());
         assert_eq!(q.tracks(), original);
+    }
+
+    #[test]
+    fn spotify_is_told_only_its_own_tracks_in_play_order() {
+        let uri = |id: &str| format!("spotify:track:{}", id.repeat(22));
+        let spotify = |id: &str| track(&uri(id));
+        let list = vec![spotify("a"), track("youtube"), spotify("b"), spotify("c")];
+        let mut q = PlayQueue::new(7);
+        q.replace(list, None, 0, None);
+        q.set_current(0);
+        assert_eq!(
+            q.upcoming_spotify_tracks(RepeatMode::Off, None),
+            [uri("b"), uri("c")]
+        );
+
+        q.set_shuffle(true, None);
+        let order: Vec<_> = q
+            .upcoming(RepeatMode::Off, None)
+            .into_iter()
+            .map(|index| q.get(index).unwrap().video_id.clone())
+            .filter(|id| id.starts_with("spotify:"))
+            .collect();
+        assert_eq!(order.len(), 2);
+        assert_eq!(q.upcoming_spotify_tracks(RepeatMode::Off, None), order);
+    }
+
+    #[test]
+    fn a_song_is_found_ahead_before_behind() {
+        let q = queue(&["a", "b", "c", "a", "d"], 1);
+        assert_eq!(q.find("a", RepeatMode::Off, None), Some(3));
+        assert_eq!(q.find("d", RepeatMode::Off, None), Some(4));
+        assert_eq!(
+            queue(&["a", "b", "c"], 2).find("a", RepeatMode::Off, None),
+            Some(0)
+        );
+        assert_eq!(q.find("missing", RepeatMode::Off, None), None);
     }
 
     #[test]

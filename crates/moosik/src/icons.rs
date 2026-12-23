@@ -51,6 +51,7 @@ icons! {
     Maximize2 => "maximize-2",
     Minimize2 => "minimize-2",
     Minus => "minus",
+    MonitorSpeaker => "monitor-speaker",
     Music => "music",
     PanelLeft => "panel-left",
     PauseFilled => "pause-filled",

@@ -3,7 +3,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::{
@@ -18,7 +18,8 @@ use tokio::{
 use url::Url;
 
 use crate::{
-    AccountProfile, ArtistCredit, CatalogTrack, Error, Result, WebSession, http_client, now_ms,
+    AccountProfile, ArtistCredit, CatalogTrack, DeviceCommand, DevicePlayback, Error,
+    RemoteCommand, Result, WebSession, devices, http_client, now_ms,
     web_auth::{cookie_header, validate_web_session},
 };
 
@@ -28,6 +29,12 @@ const PLATFORM: &str = "web_player windows 10.0.0;chrome 156.0.0.0;desktop";
 const MEDIA_REPORT_PLATFORM: &str = "web_player windows 10;chrome 156.0.0.0;desktop";
 const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 const REPORT_DIAGNOSTIC_LIMIT: usize = 2 * 1024;
+/// How long Spotify may take to send back the state for a play Moosik asked for.
+const OWN_PLAY_ECHO: Duration = Duration::from_secs(10);
+const DEVICE_METADATA_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long to wait for Spotify to select a track whose manifest another play's state
+/// already listed as upcoming.
+const SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Transport {
@@ -49,6 +56,66 @@ struct Inner {
     verification_sequence: AtomicU64,
     dealer: Mutex<Option<std::sync::Arc<crate::dealer::Dealer>>>,
     presence: Mutex<Option<String>>,
+    own_plays: std::sync::Mutex<OwnPlays>,
+    /// The last track looked up for another device.
+    device_track: std::sync::Mutex<Option<TrackMetadata>>,
+}
+
+/// The plays this transport asked for, to know their state when Spotify sends it back.
+#[derive(Default)]
+struct OwnPlays {
+    waiting: Vec<OwnPlay>,
+    /// The last one Spotify sent back.
+    last: Option<String>,
+}
+
+struct OwnPlay {
+    uri: String,
+    asked: Instant,
+    /// Given up before Spotify answered, so it may never have arrived.
+    abandoned: bool,
+}
+
+/// A play request in flight. Dropped before it is sent, its play counts as abandoned.
+struct PlayRequest<'a> {
+    own_plays: &'a std::sync::Mutex<OwnPlays>,
+    asked: Instant,
+    sent: bool,
+}
+
+impl<'a> PlayRequest<'a> {
+    fn new(own_plays: &'a std::sync::Mutex<OwnPlays>, uri: &str) -> Self {
+        let asked = Instant::now();
+        let request = Self {
+            own_plays,
+            asked,
+            sent: false,
+        };
+        request.plays().waiting.push(OwnPlay {
+            uri: uri.to_owned(),
+            asked,
+            abandoned: false,
+        });
+        request
+    }
+
+    fn plays(&self) -> std::sync::MutexGuard<'a, OwnPlays> {
+        self.own_plays.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn refused(&self) {
+        self.plays().waiting.retain(|play| play.asked != self.asked);
+    }
+}
+
+impl Drop for PlayRequest<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            for play in &mut self.plays().waiting {
+                play.abandoned |= play.asked == self.asked;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -503,6 +570,8 @@ impl Transport {
                 verification_sequence: AtomicU64::new(0),
                 dealer: Mutex::new(None),
                 presence: Mutex::new(None),
+                own_plays: std::sync::Mutex::default(),
+                device_track: std::sync::Mutex::default(),
             }),
         })
     }
@@ -594,12 +663,19 @@ impl Transport {
     }
 
     pub async fn prepare(&self, uri: &str) -> Result<PreparedTrack> {
-        let mut track = self.prepare_for_playback(uri).await?;
+        let mut track = self.prepare_for_playback(uri, &[]).await?;
         self.storage_url(&track).await?;
         track.metadata = self.metadata(uri).await.unwrap_or(track.metadata);
         Ok(track)
     }
-    pub async fn prepare_for_playback(&self, uri: &str) -> Result<PreparedTrack> {
+
+    /// Starts `uri` on this device and returns what is needed to play it. `upcoming` is
+    /// what plays after it, so Next in another Spotify app stays in the same queue.
+    pub async fn prepare_for_playback(
+        &self,
+        uri: &str,
+        upcoming: &[String],
+    ) -> Result<PreparedTrack> {
         track_id(uri)?;
         if self.inner.expires_at <= now_ms()? {
             return Err(Error::AuthorizationExpired);
@@ -619,15 +695,7 @@ impl Transport {
                 "device registration",
             )
             .await?;
-        self.api(Method::POST, &format!("/connect-state/v1/player/command/from/{device}/to/{device}"), Some(json!({
-            "command": {
-                "context":{"uri":uri,"url":format!("context://{uri}"),"metadata":{}},
-                "play_origin":{"feature_identifier":"search","feature_version":"web-player_2026-10-09_1791504000000_d873ee9db135","referrer_identifier":"search"},
-                "options":{"license":"tft","skip_to":{},"player_options_override":{}},
-                "logging_params":{"page_instance_ids":[],"interaction_ids":[],"command_id":correlation()},
-                "endpoint":"play"
-            }
-        })), "play request").await?;
+        self.request_play(uri, upcoming).await?;
         drop(registration);
         *self.inner.presence.lock().await = Some(connection_id);
         let (manifest_tx, mut manifests) = watch::channel(None);
@@ -644,7 +712,7 @@ impl Transport {
             selections: selection_tx,
             selected,
         };
-        let resolved = tokio::time::timeout(Duration::from_secs(18), async {
+        let mut resolved = tokio::time::timeout(Duration::from_secs(18), async {
             loop {
                 if let Some(value) = manifests.borrow_and_update().clone() {
                     return Ok(value);
@@ -654,6 +722,14 @@ impl Transport {
         })
         .await
         .map_err(|_| Error::Timeout("manifest"))??;
+        if track_dealer.selected.borrow().is_none() {
+            let mut selected = track_dealer.selected.clone();
+            let _ =
+                tokio::time::timeout(SELECTION_TIMEOUT, selected.wait_for(Option::is_some)).await;
+            if let Some(latest) = manifests.borrow().clone() {
+                resolved = latest;
+            }
+        }
         let file = &resolved["manifest"]["file_ids_mp4"][0];
         let file_id = audio_file_id(file)
             .ok_or(Error::Invalid("audio manifest"))?
@@ -694,6 +770,77 @@ impl Transport {
             reporting,
             verification,
         })
+    }
+
+    async fn request_play(&self, uri: &str, upcoming: &[String]) -> Result<()> {
+        let mut request = PlayRequest::new(&self.inner.own_plays, uri);
+        let mut sent = self.send_play(uri, upcoming).await;
+        if !upcoming.is_empty()
+            && let Err(Error::Http {
+                status: 400 | 403 | 404 | 422,
+                ..
+            }) = sent
+        {
+            sent = self.send_play(uri, &[]).await;
+        }
+        match sent {
+            Ok(()) => request.sent = true,
+            Err(Error::Http { .. }) => request.refused(),
+            Err(_) => {}
+        }
+        sent
+    }
+
+    async fn send_play(&self, uri: &str, upcoming: &[String]) -> Result<()> {
+        let device = &self.inner.device_id;
+        let (context, options) = play_context(uri, upcoming);
+        self.api(Method::POST, &format!("/connect-state/v1/player/command/from/{device}/to/{device}"), Some(json!({
+            "command": {
+                "context":context,
+                "play_origin":{"feature_identifier":"search","feature_version":"web-player_2026-10-09_1791504000000_d873ee9db135","referrer_identifier":"search"},
+                "options":options,
+                "logging_params":{"page_instance_ids":[],"interaction_ids":[],"command_id":correlation()},
+                "endpoint":"play"
+            }
+        })), "play request").await?;
+        Ok(())
+    }
+
+    /// Whether `command` is Spotify sending back a play this transport asked for, or a
+    /// state from before that play, rather than something another app wants. Each play's
+    /// state is only expected once, and a pause or a seek is never part of it. Another song
+    /// picked in a Spotify app is always wanted.
+    pub fn is_own_play(&self, command: &RemoteCommand) -> bool {
+        let RemoteCommand::Play {
+            track,
+            paused,
+            start,
+            follows,
+            picked,
+        } = command
+        else {
+            return false;
+        };
+        let mut own_plays = self
+            .inner
+            .own_plays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let OwnPlays { waiting, last } = &mut *own_plays;
+        waiting.retain(|play| play.asked.elapsed() < OWN_PLAY_ECHO);
+        if let Some(index) = waiting.iter().position(|play| play.uri == track.uri) {
+            waiting.drain(..=index);
+            *last = Some(track.uri.clone());
+            return !paused && start.is_none_or(|start| start == 0.0);
+        }
+        let Some(next) = waiting.iter().rev().find(|play| !play.abandoned) else {
+            return false;
+        };
+        !picked
+            && match follows {
+                Some(from) => *from != next.uri,
+                None => last.as_ref() == Some(&track.uri),
+            }
     }
 
     pub async fn report_playback(
@@ -1153,7 +1300,14 @@ impl Transport {
     pub async fn dealer_events(
         &self,
     ) -> Result<tokio::sync::broadcast::Receiver<crate::dealer::DealerMessage>> {
-        Ok(self.shared_dealer().await?.subscribe())
+        let events = self.shared_dealer().await?.subscribe();
+        self.inner
+            .own_plays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .clear();
+        Ok(events)
     }
 
     /// Registers this device with Spotify so remote apps can see and target it. Once
@@ -1176,6 +1330,135 @@ impl Transport {
         *registered = Some(connection_id);
         Ok(())
     }
+
+    /// Asks Spotify to push what the listener's other devices play over this dealer
+    /// connection, and returns what they play now.
+    pub async fn watch_devices(&self) -> Result<Option<DevicePlayback>> {
+        let dealer = self.shared_dealer().await?;
+        let connection_id = wait_connection(&dealer).await?;
+        let mut headers = self.inner.headers.clone();
+        headers.insert(
+            "x-spotify-connection-id",
+            HeaderValue::from_str(&connection_id)
+                .map_err(|_| Error::Invalid("Dealer connection identity"))?,
+        );
+        let observer = devices::observer_id(&self.inner.device_id);
+        let cluster = self
+            .api_with_headers(
+                Method::PUT,
+                &format!("/connect-state/v1/devices/{observer}"),
+                Some(json!({
+                    "member_type": "CONNECT_STATE",
+                    "device": {"device_info": {"capabilities": {
+                        "can_be_player": false, "hidden": true, "needs_full_player_state": true,
+                    }}},
+                })),
+                "device observer",
+                &headers,
+            )
+            .await?;
+        Ok(self.device_playback(&cluster).await)
+    }
+
+    /// What another of the listener's devices is playing now.
+    pub async fn current_device_playback(&self) -> Result<Option<DevicePlayback>> {
+        let observer = devices::observer_id(&self.inner.device_id);
+        let cluster = self
+            .api(
+                Method::GET,
+                &format!("/connect-state/v1/cluster?device_id={observer}"),
+                None,
+                "device state",
+            )
+            .await?;
+        Ok(self.device_playback(&cluster).await)
+    }
+
+    /// Reads a cluster, looking up the song when the cluster only names its uri.
+    pub async fn device_playback(&self, cluster: &Value) -> Option<DevicePlayback> {
+        let mut playback =
+            devices::playback(cluster, &self.inner.device_id, now_ms().unwrap_or_default())?;
+        let track = &playback.track;
+        if !track.title.is_empty() && !track.artist_names.is_empty() && track.cover_url.is_some() {
+            return Some(playback);
+        }
+        let known = self
+            .inner
+            .device_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|known| known.uri == track.uri);
+        let found = match known {
+            Some(known) => Some(known),
+            None => tokio::time::timeout(DEVICE_METADATA_TIMEOUT, self.metadata(&track.uri))
+                .await
+                .ok()
+                .and_then(Result::ok),
+        };
+        if let Some(mut found) = found {
+            *self
+                .inner
+                .device_track
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+            found.duration_ms = playback.track.duration_ms.or(found.duration_ms);
+            playback.track = found;
+        } else if playback.track.title.is_empty() {
+            playback.track.title = "Spotify".to_owned();
+        }
+        Some(playback)
+    }
+
+    /// Sends a control to another of the listener's devices.
+    pub async fn control_device(&self, device_id: &str, command: DeviceCommand) -> Result<()> {
+        if !devices::valid_device_id(device_id) {
+            return Err(Error::Invalid("device id"));
+        }
+        let (method, route, body) = command.request(&correlation());
+        self.api(
+            method,
+            &format!(
+                "/connect-state/v1/{route}/from/{}/to/{device_id}",
+                self.inner.device_id
+            ),
+            Some(body),
+            "device control",
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// The context and options of a play command: `uri` alone, or at the head of the songs
+/// that follow it. Shuffle and repeat are off because the order is already Moosik's.
+fn play_context(uri: &str, upcoming: &[String]) -> (Value, Value) {
+    if upcoming.is_empty() {
+        return (
+            json!({"uri": uri, "url": format!("context://{uri}"), "metadata": {}}),
+            json!({"license": "tft", "skip_to": {}, "player_options_override": {}}),
+        );
+    }
+    let tracks: Vec<_> = std::iter::once(uri)
+        .chain(upcoming.iter().map(String::as_str))
+        .map(|uri| json!({"uri": uri, "metadata": {}}))
+        .collect();
+    (
+        json!({
+            "uri": "spotify:internal:harmony-play-tracks",
+            "metadata": {},
+            "pages": [{"tracks": tracks}],
+        }),
+        json!({
+            "license": "tft",
+            "skip_to": {"track_index": 0},
+            "player_options_override": {
+                "shuffling_context": false,
+                "repeating_context": false,
+                "repeating_track": false,
+            },
+        }),
+    )
 }
 
 fn register_device_body(device: &str, connection_id: &str) -> Value {
@@ -1396,7 +1679,7 @@ async fn body(
     Ok(bytes)
 }
 
-fn unsigned_number(value: &Value) -> Option<u64> {
+pub(crate) fn unsigned_number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
@@ -1842,6 +2125,8 @@ mod tests {
                 verification_sequence: AtomicU64::new(0),
                 dealer: Mutex::new(None),
                 presence: Mutex::new(None),
+                own_plays: std::sync::Mutex::default(),
+                device_track: std::sync::Mutex::default(),
             }),
         }
     }
@@ -2360,7 +2645,7 @@ mod tests {
             .unwrap();
         let uri = "spotify:track:0000000000000000000000";
         assert!(matches!(
-            transport.prepare_for_playback(uri).await,
+            transport.prepare_for_playback(uri, &[]).await,
             Err(Error::AuthorizationExpired)
         ));
         assert!(matches!(
@@ -2371,6 +2656,221 @@ mod tests {
             transport.service_certificate().await,
             Err(Error::AuthorizationExpired)
         ));
+    }
+
+    fn play(uri: &str, follows: Option<&str>) -> RemoteCommand {
+        RemoteCommand::Play {
+            track: metadata(&json!({}), uri),
+            paused: false,
+            start: None,
+            follows: follows.map(str::to_owned),
+            picked: false,
+        }
+    }
+
+    #[test]
+    fn spotify_sending_back_moosiks_own_play_is_not_a_request() {
+        let transport = transport(u64::MAX);
+        let ask = |uri: &str| PlayRequest::new(&transport.inner.own_plays, uri).sent = true;
+        assert!(!transport.is_own_play(&play("a", None)));
+
+        ask("a");
+        assert!(!transport.is_own_play(&RemoteCommand::Pause(true)));
+        assert!(transport.is_own_play(&play("a", None)));
+        assert!(!transport.is_own_play(&play("a", None)));
+
+        for (paused, start, own) in [
+            (true, None, false),
+            (false, Some(90.0), false),
+            (false, Some(0.0), true),
+        ] {
+            ask("a");
+            let command = RemoteCommand::Play {
+                track: metadata(&json!({}), "a"),
+                paused,
+                start,
+                follows: None,
+                picked: false,
+            };
+            assert_eq!(transport.is_own_play(&command), own);
+        }
+
+        ask("b");
+        ask("c");
+        assert!(transport.is_own_play(&play("a", None)));
+        assert!(transport.is_own_play(&play("d", Some("a"))));
+        assert!(!transport.is_own_play(&play("d", Some("c"))));
+        assert!(transport.is_own_play(&play("c", None)));
+        assert!(!transport.is_own_play(&play("a", None)));
+
+        let long_ago = Instant::now().checked_sub(OWN_PLAY_ECHO).unwrap();
+        ask("a");
+        transport.inner.own_plays.lock().unwrap().waiting[0].asked = long_ago;
+        assert!(!transport.is_own_play(&play("d", Some("b"))));
+    }
+
+    #[test]
+    fn a_song_chosen_while_moosiks_own_play_is_in_flight_is_kept() {
+        let transport = transport(u64::MAX);
+        let ask = |uri: &str| PlayRequest::new(&transport.inner.own_plays, uri).sent = true;
+        ask("a");
+        assert!(transport.is_own_play(&play("a", None)));
+        ask("b");
+        assert!(!transport.is_own_play(&play("other", None)));
+        assert!(transport.is_own_play(&play("a", None)));
+        let picked = RemoteCommand::Play {
+            track: metadata(&json!({}), "a"),
+            paused: false,
+            start: None,
+            follows: None,
+            picked: true,
+        };
+        assert!(!transport.is_own_play(&picked));
+        assert!(transport.is_own_play(&play("b", None)));
+    }
+
+    #[test]
+    fn a_play_given_up_only_answers_for_itself() {
+        let transport = transport(u64::MAX);
+        PlayRequest::new(&transport.inner.own_plays, "a").sent = true;
+        assert!(transport.is_own_play(&play("a", None)));
+        drop(PlayRequest::new(&transport.inner.own_plays, "b"));
+        assert!(!transport.is_own_play(&play("c", Some("a"))));
+        assert!(!transport.is_own_play(&play("a", None)));
+        assert!(transport.is_own_play(&play("b", None)));
+    }
+
+    #[test]
+    fn a_play_carries_the_songs_that_follow_in_moosiks_order() {
+        let (context, options) = play_context("a", &[]);
+        assert_eq!(context["uri"], "a");
+        assert_eq!(context["url"], "context://a");
+        assert_eq!(options["skip_to"], json!({}));
+
+        let (context, options) = play_context("a", &["b".to_owned(), "c".to_owned()]);
+        let tracks = context["pages"][0]["tracks"].as_array().unwrap();
+        let uris: Vec<_> = tracks.iter().map(|track| &track["uri"]).collect();
+        assert_eq!(uris, ["a", "b", "c"]);
+        assert_eq!(options["skip_to"]["track_index"], 0);
+        assert_eq!(
+            options["player_options_override"]["shuffling_context"],
+            false
+        );
+    }
+
+    /// Answers each request in turn with its status and body, and returns what was asked.
+    async fn answer(
+        server: tokio::net::TcpListener,
+        replies: Vec<(u16, String)>,
+    ) -> Vec<(String, Value)> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let mut requests = Vec::new();
+        for (status, reply) in replies {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+            }
+            let length = head
+                .to_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let line = head.lines().next().unwrap().to_owned();
+            requests.push((line, serde_json::from_slice(&body).unwrap_or_default()));
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    }
+
+    async fn served(replies: Vec<(u16, String)>) -> (Transport, JoinHandle<Vec<(String, Value)>>) {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut transport = transport(u64::MAX);
+        let inner = Arc::get_mut(&mut transport.inner).unwrap();
+        inner.device_id = "moosik".to_owned();
+        inner.spclient = Url::parse(&format!("http://{}", server.local_addr().unwrap())).unwrap();
+        (transport, tokio::spawn(answer(server, replies)))
+    }
+
+    #[tokio::test]
+    async fn a_refused_queue_still_plays_the_song() {
+        let (transport, requests) =
+            served(vec![(400, String::new()), (200, "{}".to_owned())]).await;
+        transport
+            .request_play("spotify:track:a", &["spotify:track:b".to_owned()])
+            .await
+            .unwrap();
+        let requests = requests.await.unwrap();
+        assert!(requests[0].1["command"]["context"]["pages"].is_array());
+        assert_eq!(
+            requests[1].1["command"]["context"]["uri"],
+            "spotify:track:a"
+        );
+        assert!(transport.is_own_play(&play("spotify:track:a", None)));
+
+        let (transport, _requests) = served(vec![(500, String::new())]).await;
+        assert!(
+            transport
+                .request_play("spotify:track:a", &[])
+                .await
+                .is_err()
+        );
+        assert!(!transport.is_own_play(&play("spotify:track:a", None)));
+    }
+
+    #[tokio::test]
+    async fn device_controls_go_from_this_device_to_the_other() {
+        let (transport, requests) =
+            served(vec![(200, "{}".to_owned()), (200, String::new())]).await;
+        for command in [DeviceCommand::Next, DeviceCommand::Volume(0.0)] {
+            transport.control_device("phone", command).await.unwrap();
+        }
+        assert!(
+            transport
+                .control_device("../phone", DeviceCommand::Next)
+                .await
+                .is_err()
+        );
+        let requests = requests.await.unwrap();
+        assert_eq!(
+            requests[0].0,
+            "POST /connect-state/v1/player/command/from/moosik/to/phone HTTP/1.1"
+        );
+        assert_eq!(requests[0].1["command"]["endpoint"], "skip_next");
+        assert_eq!(
+            requests[1].0,
+            "PUT /connect-state/v1/connect/volume/from/moosik/to/phone HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_devices_song_is_looked_up_once_when_only_its_uri_is_known() {
+        let uri = "spotify:track:3TO7bbrUKrOSPGRTB5MeCz";
+        let cluster = json!({
+            "active_device_id": "phone",
+            "player_state": {
+                "is_playing": true, "duration": "200000", "track": {"uri": uri},
+            },
+            "devices": {"phone": {"name": "Pixel", "capabilities": {"is_observable": true}}},
+        });
+        let found = json!({
+            "name": "Song", "artist": [{"name": "Artist"}], "duration": 190_000,
+        });
+        let (transport, requests) = served(vec![(200, found.to_string())]).await;
+        for _ in 0..2 {
+            let playback = transport.device_playback(&cluster).await.unwrap();
+            assert_eq!(playback.track.title, "Song");
+            assert_eq!(playback.track.artist_names, ["Artist"]);
+            assert_eq!(playback.track.duration_ms, Some(200_000));
+        }
+        assert_eq!(requests.await.unwrap().len(), 1);
     }
 
     #[tokio::test]

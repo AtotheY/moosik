@@ -426,36 +426,42 @@ fn playlist_status(ui: &mut egui::Ui, palette: &theme::Palette, message: &str) {
 }
 
 /// The player bar's cover is drawn 56pt across and is always on screen.
-const BAR_ART_PT: f32 = 56.0;
+pub(super) const BAR_ART_PT: f32 = 56.0;
 /// How wide the title and credits field is allowed to grow before the rating column stops
 /// following it. Wide enough for a full title at 13pt, narrow enough that the thumbs stay
 /// beside the credits rather than out towards the transport.
-const FIELD_MAX_W: f32 = 320.0;
+pub(super) const FIELD_MAX_W: f32 = 320.0;
 /// The transport's width: shuffle, previous, play, next, repeat. Centred on the window, and
 /// shared with the title cap so the two never overlap.
-const TRANSPORT_W: f32 = 250.0;
+pub(super) const TRANSPORT_W: f32 = 250.0;
 /// The play button's diameter, and the transport row's height.
-const PLAY_DIAMETER: f32 = 40.0;
+pub(super) const PLAY_DIAMETER: f32 = 40.0;
 /// An icon button's box at the transport's 16 pt glyphs (`widgets::icon_button` pads by 14).
-const TRANSPORT_ICON_BOX: f32 = 16.0 + 14.0;
+pub(super) const TRANSPORT_ICON_BOX: f32 = 16.0 + 14.0;
 /// Where the transport row and the seek bar sit, from the bar's vertical centre. Together they
 /// span from the play button's top to the time labels' bottom, and these offsets centre that
 /// span on the bar — the line the cover and the right-hand controls are centred on — rather
 /// than leaving it 6 pt high, as the old −12/+16 did.
-const TRANSPORT_DY: f32 = -6.0;
-const SEEK_DY: f32 = 22.0;
+pub(super) const TRANSPORT_DY: f32 = -6.0;
+pub(super) const SEEK_DY: f32 = 22.0;
 /// A pair of 36pt targets, grouped like YouTube Music's player rating control.
 const RATING_PILL_W: f32 = 72.0;
 const RATING_PILL_H: f32 = 32.0;
-const CONTROL_GAP: f32 = 8.0;
+pub(super) const CONTROL_GAP: f32 = 8.0;
 /// Right inset, slider, gap and mute button.
 const COMPACT_CLUSTER_W: f32 = 14.0 + 76.0 + CONTROL_GAP + 30.0;
 /// The full cluster also has Queue and Lyrics. A video adds one more button.
 const CONTROL_CLUSTER_W: f32 = COMPACT_CLUSTER_W + 2.0 * (30.0 + CONTROL_GAP);
 /// Below this much room for the title and credits, use the compact transport and top seek line.
-const FULL_FIELD_MIN: f32 = 80.0;
+pub(super) const FULL_FIELD_MIN: f32 = 80.0;
 
-fn control_cluster_w(ratings: bool, panels: bool, video: bool, volume_track: bool) -> f32 {
+fn control_cluster_w(
+    ratings: bool,
+    panels: bool,
+    video: bool,
+    device: bool,
+    volume_track: bool,
+) -> f32 {
     let volume = if volume_track {
         COMPACT_CLUSTER_W
     } else {
@@ -468,6 +474,7 @@ fn control_cluster_w(ratings: bool, panels: bool, video: bool, volume_track: boo
             0.0
         }
         + if video { 30.0 + CONTROL_GAP } else { 0.0 }
+        + if device { 30.0 + CONTROL_GAP } else { 0.0 }
         + if ratings {
             RATING_PILL_W + CONTROL_GAP
         } else {
@@ -477,16 +484,23 @@ fn control_cluster_w(ratings: bool, panels: bool, video: bool, volume_track: boo
 
 /// Keep the ratings and transport reachable at the minimum window width. The volume slider
 /// yields to its mute button only when keeping it would squeeze out the song's credits.
-fn compact_volume_track(width: f32, save_w: f32, row_w: f32, ratings: bool) -> bool {
+fn compact_volume_track(width: f32, save_w: f32, row_w: f32, ratings: bool, device: bool) -> bool {
     let title_x = 14.0 + BAR_ART_PT + 12.0;
     width
-        - control_cluster_w(ratings, false, false, true)
+        - control_cluster_w(ratings, false, false, device, true)
         - CONTROL_GAP
         - row_w
         - save_w
         - CONTROL_GAP
         - title_x
         >= FULL_FIELD_MIN
+}
+
+/// Whether the ratings leave the song enough room in the compact bar, without the volume slider.
+fn compact_ratings_fit(width: f32, save_w: f32, row_w: f32, device: bool) -> bool {
+    let title_x = 14.0 + BAR_ART_PT + 12.0;
+    let cluster_w = control_cluster_w(true, false, false, device, false);
+    width - cluster_w - CONTROL_GAP - row_w - save_w - CONTROL_GAP - title_x >= FULL_FIELD_MIN
 }
 
 fn rating_pill(ui: &mut egui::Ui, palette: &theme::Palette, track: &Track) -> Option<RowAction> {
@@ -554,7 +568,7 @@ fn rating_pill(ui: &mut egui::Ui, palette: &theme::Palette, track: &Track) -> Op
 /// mid-size window a third was wide enough that the elapsed label, which the now-playing text
 /// has to clear, cut "The Weeknd • Kiss Land" down to "Kiss Lan" with room to spare in the
 /// middle.
-fn seek_width(width: f32, cluster_left: f32, total_w: f32, center_x: f32) -> f32 {
+pub(super) fn seek_width(width: f32, cluster_left: f32, total_w: f32, center_x: f32) -> f32 {
     // The label is painted 10pt past the bar's right end; the 6pt is the gap it must leave.
     let room = cluster_left - 6.0 - 10.0 - total_w - center_x;
     (width * 0.5 - 250.0)
@@ -565,7 +579,7 @@ fn seek_width(width: f32, cluster_left: f32, total_w: f32, center_x: f32) -> f32
 /// How wide the title and credits field is in the full layout of a bar `width` wide: from the
 /// cover to the transport, or to the elapsed label hanging left of the seek bar, whichever is
 /// nearer, less the thumbs. The same clearances `player_bar` lays the full bar out with.
-fn full_field_w(width: f32, thumbs_w: f32, total_w: f32, cluster_w: f32) -> f32 {
+pub(super) fn full_field_w(width: f32, thumbs_w: f32, total_w: f32, cluster_w: f32) -> f32 {
     let center = width / 2.0;
     let bar_w = seek_width(width, width - cluster_w, total_w, center);
     let title_x = 14.0 + BAR_ART_PT + 12.0;
@@ -690,16 +704,22 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     let screen_w = ui.ctx().content_rect().width();
     let panels = theme::right_panel_fits(screen_w);
     let video = app.now.track.as_ref().is_some_and(|track| track.wide);
-    let full_cluster_w = control_cluster_w(ratings, panels, video, true);
+    let device = app.other_device().map(|device| device.name().to_owned());
+    let full_cluster_w = control_cluster_w(ratings, panels, video, device.is_some(), true);
     let compact = full_field_w(rect.width(), thumbs_w, total_w, full_cluster_w) < FULL_FIELD_MIN
         || rect.width() - full_cluster_w < rect.width() / 2.0 + TRANSPORT_W / 2.0 + CONTROL_GAP;
     // The transport row's own width — 30 pt icon buttons around the 40 pt play button and the
     // gaps between: four icons in full, two compact (no shuffle or repeat).
     let icons = if compact { 2.0 } else { 4.0 };
     let row_w = icons * TRANSPORT_ICON_BOX + PLAY_DIAMETER + icons * ui.spacing().item_spacing.x;
-    let volume_track = !compact || compact_volume_track(rect.width(), thumbs_w, row_w, ratings);
+    let ratings = ratings
+        && (!compact
+            || device.is_none()
+            || compact_ratings_fit(rect.width(), thumbs_w, row_w, true));
+    let volume_track =
+        !compact || compact_volume_track(rect.width(), thumbs_w, row_w, ratings, device.is_some());
     let cluster_w = if compact {
-        control_cluster_w(ratings, false, false, volume_track)
+        control_cluster_w(ratings, false, false, device.is_some(), volume_track)
     } else {
         full_cluster_w
     };
@@ -1156,6 +1176,14 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
         app.toggle_video();
     }
 
+    if let Some(device) = device
+        && widgets::icon_button(&mut vui, &p, Icon::MonitorSpeaker, 16.0, false)
+            .on_hover_text(crate::ui::tips::show_device(&device))
+            .clicked()
+    {
+        app.show_device(true);
+    }
+
     if ratings
         && let Some(track) = app.now.track.as_ref()
         && let Some(action) = rating_pill(&mut vui, &p, track)
@@ -1348,9 +1376,14 @@ mod tests {
         let width = theme::WINDOW_MIN_W - 2.0 * (theme::GUTTER + 6.0);
         let row_w = 2.0 * TRANSPORT_ICON_BOX + PLAY_DIAMETER + 2.0 * CONTROL_GAP;
         let save_w = 36.0;
-        assert!(!compact_volume_track(width, save_w, row_w, true));
-        assert!(compact_volume_track(760.0, save_w, row_w, true));
-        let cluster_w = control_cluster_w(true, false, false, false);
+        assert!(!compact_volume_track(width, save_w, row_w, true, false));
+        assert!(compact_volume_track(760.0, save_w, row_w, true, false));
+        assert!(compact_ratings_fit(width, save_w, row_w, false));
+
+        // Another device's button takes the ratings' place where both cannot fit.
+        assert!(!compact_ratings_fit(width, save_w, row_w, true));
+        assert!(compact_ratings_fit(760.0, save_w, row_w, true));
+        let cluster_w = control_cluster_w(false, false, false, true, false);
         let transport_start = width - cluster_w - CONTROL_GAP - row_w;
         let title_x = 14.0 + BAR_ART_PT + 12.0;
         assert!(transport_start - save_w - CONTROL_GAP - title_x >= FULL_FIELD_MIN);
@@ -1358,7 +1391,7 @@ mod tests {
         // Even with a video and both panels, seek labels clear the pill at every full width.
         for window in [900.0, 1100.0, 1512.0, 1920.0] {
             let width = window - 2.0 * (theme::GUTTER + 6.0);
-            let cluster_left = width - control_cluster_w(true, true, true, true);
+            let cluster_left = width - control_cluster_w(true, true, true, true, true);
             let bar_w = seek_width(width, cluster_left, 45.0, width / 2.0);
             assert!(width / 2.0 + bar_w / 2.0 + 10.0 + 45.0 <= cluster_left - 6.0);
         }

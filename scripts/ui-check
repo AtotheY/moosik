@@ -4,12 +4,13 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-usage() { echo "Usage: scripts/ui-check queue | app <command> | --list | --help"; }
+usage() { echo "Usage: scripts/ui-check queue | device | app <command> | --list | --help"; }
 case "${1:-}" in
-    --list) printf '%s\n' queue app; exit 0 ;;
+    --list) printf '%s\n' queue device app; exit 0 ;;
     app) shift; exec ./scripts/ui-session "$@" ;;
     -h|--help) usage; exit 0 ;;
-    queue) test_name=ui::upnext::ui_check::queue ;;
+    queue) test_name=ui::upnext::ui_check::queue; states=(empty sparse populated) ;;
+    device) test_name=ui::device_bar::ui_check::device; states=(playing long locked) ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ $# != 1 ]]; then usage >&2; exit 2; fi
@@ -25,7 +26,7 @@ echo "Screenshots: $MOOSIK_UI_CHECK_DIR"
 "${cargo_cmd[@]}" test --locked -p moosik --features ui-check --lib "$test_name" -- --exact --ignored --nocapture
 # Cargo treats a filter that matches zero tests as success.
 for size in normal narrow; do
-    for state in empty sparse populated; do
+    for state in "${states[@]}"; do
         test -s "$MOOSIK_UI_CHECK_DIR/$size-$state.png" || { echo "Missing $size-$state.png" >&2; exit 1; }
     done
 done

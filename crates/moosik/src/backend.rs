@@ -14,6 +14,7 @@ use moosik_resolve::{
     ChainResolver, StreamCache, StreamResolver, VideoId, VideoResolver, VideoStreamCache,
     YtDlpResolver,
 };
+use moosik_spotify::{DeviceCommand, DevicePlayback};
 use tracing::{debug, info, warn};
 
 use crate::api::Api;
@@ -145,6 +146,15 @@ pub enum Event {
     /// arrived.
     SpotifyRemote {
         command: moosik_spotify::RemoteCommand,
+        account: u64,
+    },
+    /// What another of the listener's Spotify devices is playing; `None` once none is.
+    SpotifyDevice {
+        playback: Option<Box<DevicePlayback>>,
+        account: u64,
+    },
+    /// Another Spotify device did not take a control.
+    SpotifyDeviceFailed {
         account: u64,
     },
     DownloadDone {
@@ -1487,6 +1497,8 @@ pub struct Backend {
     /// Video id → downloaded file. `App` owns `downloads.json` and pushes the map here; the
     /// backend only reads it, to play a downloaded track from disk instead of resolving.
     downloads: Arc<std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>>,
+    /// Controls for another Spotify device, by its id, in the order they were asked for.
+    device_controls: tokio::sync::mpsc::UnboundedSender<(String, DeviceCommand)>,
 }
 
 impl Drop for Backend {
@@ -1545,6 +1557,7 @@ impl Backend {
         let (tx, rx) = channel();
 
         Self::spawn_spotify_remote(&rt, tx.clone(), ctx.clone());
+        let device_controls = Self::spawn_device_controls(&rt, tx.clone(), ctx.clone());
 
         let api = Arc::new(Api::new()?);
         // One pool for the guest `player` requests and the stream ranges after them, kept warm
@@ -1602,6 +1615,7 @@ impl Backend {
             ctx,
             scrobble_generation: Arc::new(AtomicU64::new(0)),
             downloads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            device_controls,
         })
     }
 
@@ -1612,35 +1626,87 @@ impl Backend {
         }
     }
 
+    pub(crate) fn control_spotify_device(&self, device_id: String, command: DeviceCommand) {
+        let _ = self.device_controls.send((device_id, command));
+    }
+
+    /// Sends controls to other Spotify devices one at a time. A slider's older values are
+    /// skipped once a newer one is waiting, and a refused control drops the ones behind it
+    /// and reports what the device is really doing.
+    fn spawn_device_controls(
+        rt: &tokio::runtime::Runtime,
+        tx: Sender<Event>,
+        ctx: egui::Context,
+    ) -> tokio::sync::mpsc::UnboundedSender<(String, DeviceCommand)> {
+        let (controls, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        rt.spawn(async move {
+            let mut next: Option<(String, DeviceCommand)> = None;
+            while let Some((device, mut command)) = match next.take() {
+                Some(control) => Some(control),
+                None => waiting.recv().await,
+            } {
+                while let Ok(newer) = waiting.try_recv() {
+                    if newer.0 == device && newer.1.replaces(&command) {
+                        command = newer.1;
+                    } else {
+                        next = Some(newer);
+                        break;
+                    }
+                }
+                let account = crate::spotify::account();
+                let Err(error) = crate::spotify::control_device(&device, command).await else {
+                    continue;
+                };
+                warn!(error = %format!("{error:#}"), "Spotify device control failed");
+                next = None;
+                while waiting.try_recv().is_ok() {}
+                Self::emit(&tx, &ctx, Event::SpotifyDeviceFailed { account });
+                if let Ok(playback) = crate::spotify::current_device_playback().await {
+                    let playback = playback.map(Box::new);
+                    Self::emit(&tx, &ctx, Event::SpotifyDevice { playback, account });
+                }
+            }
+        });
+        controls
+    }
+
     /// Listens for Spotify's remote control for the whole app's life: register this device
     /// so other Spotify apps can see and target it, then forward every control command to
-    /// the app. It starts over on the current transport whenever that is replaced (a
-    /// sign-in, a sign-out, a token refresh) and soon after the connection drops, and backs
-    /// off while it cannot connect or register.
+    /// the app, along with what the listener's other devices play. It starts over on the
+    /// current transport whenever that is replaced (a sign-in, a sign-out, a token refresh)
+    /// and soon after the connection drops, and backs off while it cannot connect or
+    /// register.
     fn spawn_spotify_remote(rt: &tokio::runtime::Runtime, tx: Sender<Event>, ctx: egui::Context) {
         const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
         const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
         rt.spawn(async move {
             let mut retry = RETRY;
+            let mut device = false;
             loop {
                 let mut changes = crate::spotify::transport_changes();
                 let account = crate::spotify::account();
-                let delay =
-                    match Self::listen_spotify_remote(&tx, &ctx, &mut changes, account).await {
-                        RemoteEnd::Replaced => {
-                            retry = RETRY;
-                            continue;
-                        }
-                        RemoteEnd::Dropped => {
-                            retry = RETRY;
-                            RETRY
-                        }
-                        RemoteEnd::Failed => {
-                            let delay = retry;
-                            retry = (retry * 2).min(RETRY_MAX);
-                            delay
-                        }
-                    };
+                let end =
+                    Self::listen_spotify_remote(&tx, &ctx, &mut changes, account, &mut device)
+                        .await;
+                if matches!(end, RemoteEnd::Failed) && std::mem::take(&mut device) {
+                    let playback = None;
+                    Self::emit(&tx, &ctx, Event::SpotifyDevice { playback, account });
+                }
+                let delay = match end {
+                    RemoteEnd::Replaced => {
+                        retry = RETRY;
+                        continue;
+                    }
+                    RemoteEnd::Dropped => {
+                        retry = RETRY;
+                        RETRY
+                    }
+                    RemoteEnd::Failed => {
+                        let delay = retry;
+                        retry = (retry * 2).min(RETRY_MAX);
+                        delay
+                    }
+                };
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = changes.changed() => retry = RETRY,
@@ -1650,12 +1716,14 @@ impl Backend {
     }
 
     /// One run of the remote listener on the current transport, until it is replaced or its
-    /// connection drops. Each command carries the account it arrived for.
+    /// connection drops. Each command carries the account it arrived for. `device` is
+    /// whether the app was last told of another device playing.
     async fn listen_spotify_remote(
         tx: &Sender<Event>,
         ctx: &egui::Context,
         changes: &mut tokio::sync::watch::Receiver<u64>,
         account: u64,
+        device: &mut bool,
     ) -> RemoteEnd {
         let Ok(transport) = crate::spotify::transport().await else {
             return RemoteEnd::Failed;
@@ -1677,26 +1745,92 @@ impl Backend {
             );
             return RemoteEnd::Failed;
         }
+        let devices = Self::follow_spotify_devices(
+            tx,
+            ctx,
+            &transport,
+            events.resubscribe(),
+            account,
+            device,
+        );
+        let commands = async {
+            loop {
+                tokio::select! {
+                    _ = changes.changed() => return RemoteEnd::Replaced,
+                    event = events.recv() => match event {
+                        Ok(message) => {
+                            if !moosik_spotify::is_command_uri(&message.uri) {
+                                continue;
+                            }
+                            for command in moosik_spotify::remote_commands(&message.payload) {
+                                if !transport.is_own_play(&command) {
+                                    Self::emit(tx, ctx, Event::SpotifyRemote { command, account });
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return RemoteEnd::Dropped;
+                        }
+                    },
+                }
+            }
+        };
+        tokio::select! {
+            end = commands => end,
+            () = devices => RemoteEnd::Dropped,
+        }
+    }
+
+    /// Reports what the listener's other devices play until the connection drops. Kept
+    /// apart from the commands, which must not wait while a song is looked up.
+    async fn follow_spotify_devices(
+        tx: &Sender<Event>,
+        ctx: &egui::Context,
+        transport: &moosik_spotify::Transport,
+        mut events: tokio::sync::broadcast::Receiver<moosik_spotify::DealerMessage>,
+        account: u64,
+        device: &mut bool,
+    ) {
+        const WATCH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+        let mut report = |playback: Option<DevicePlayback>| {
+            if playback.is_some() || *device {
+                *device = playback.is_some();
+                let playback = playback.map(Box::new);
+                Self::emit(tx, ctx, Event::SpotifyDevice { playback, account });
+            }
+        };
+        let mut watching = false;
+        let mut watch = tokio::time::interval(WATCH_RETRY);
         loop {
             tokio::select! {
-                _ = changes.changed() => return RemoteEnd::Replaced,
+                _ = watch.tick(), if !watching => match transport.watch_devices().await {
+                    Ok(playback) => {
+                        watching = true;
+                        report(playback);
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "Spotify device updates unavailable"
+                        );
+                        report(None);
+                    }
+                },
                 event = events.recv() => match event {
                     Ok(message) => {
-                        if !moosik_spotify::is_command_uri(&message.uri) {
-                            continue;
-                        }
-                        for command in moosik_spotify::remote_commands(&message.payload) {
-                            Backend::emit(tx, ctx, Event::SpotifyRemote { command, account });
+                        let cluster = &message.payload["cluster"];
+                        if moosik_spotify::is_cluster_uri(&message.uri) && cluster.is_object() {
+                            report(transport.device_playback(cluster).await);
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return RemoteEnd::Dropped;
-                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
             }
         }
     }
+
     /// Download one track to `~/Music/moosik`, reporting progress, then write its tags and cover.
     /// Completion carries the `Track` back so the app can add it to the index.
     pub fn download_track(&self, track: Track, format: &'static str) {
@@ -3610,7 +3744,8 @@ impl Backend {
     }
 
     /// Returns the generation this attempt was started under — see `App::play_generation`'s own
-    /// doc comment for why the caller needs it.
+    /// doc comment for why the caller needs it. `upcoming_spotify` is what a Spotify track is
+    /// followed by.
     pub fn play(
         &self,
         track: Track,
@@ -3618,10 +3753,11 @@ impl Backend {
         volume: f64,
         normalise: bool,
         start_at: Option<f64>,
+        upcoming_spotify: Vec<String>,
     ) -> u64 {
         let mpv = match handle {
             crate::player::PlaybackHandle::Spotify(handle) => {
-                return self.play_spotify(track, handle, volume, start_at);
+                return self.play_spotify(track, handle, volume, start_at, upcoming_spotify);
             }
             crate::player::PlaybackHandle::Mpv(mpv) => mpv,
         };
@@ -3794,6 +3930,7 @@ impl Backend {
         handle: crate::spotify_drm::Handle,
         volume: f64,
         start_at: Option<f64>,
+        upcoming: Vec<String>,
     ) -> u64 {
         let generation = self.cancel_play();
         let (tx, ctx, current) = (
@@ -3809,7 +3946,7 @@ impl Backend {
                 }
             };
             let result = tokio::select! {
-                result = crate::spotify::play(&track.video_id, handle.clone(), volume, start_at) => result,
+                result = crate::spotify::play(&track.video_id, handle.clone(), volume, start_at, &upcoming) => result,
                 _ = superseded => { handle.stop(); return; }
             };
             if current.load(Ordering::SeqCst) != generation {

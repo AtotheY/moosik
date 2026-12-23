@@ -4,6 +4,17 @@ Moosik registers its playback controls with the operating system. Play/Pause, Ne
 and Previous follow the player selected by macOS; Moosik does not globally rebind
 the media keys.
 
+## Spotify on other devices
+
+While signed in to Spotify, Moosik appears as a device in other Spotify apps and takes
+their controls. Next follows Moosik's own queue, and a song Spotify suggests plays once
+the queue has nothing left.
+
+When a song plays on another of your Spotify devices and Moosik is idle, the player bar
+shows it with the device's name. Play/Pause, Previous, Next, seeking and volume act on
+that device, and so do the same shortcuts in the Moosik window. The device button
+switches between it and Moosik's own song. Playing a song in Moosik moves playback here.
+
 ## macOS fallback setting
 
 In **Settings → System → Media keys**, turn on **Use Moosik instead of Apple
