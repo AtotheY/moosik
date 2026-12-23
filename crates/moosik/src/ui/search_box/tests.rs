@@ -35,6 +35,15 @@ fn only_a_suggestion_that_starts_with_what_was_typed_is_split() {
     assert_eq!(typed_part("radiohead", ""), 0);
 }
 
+#[test]
+fn suggestions_for_older_text_only_stay_while_they_still_fit() {
+    let suggestions = ["radiohead", "radio", "creep radiohead"].map(str::to_owned);
+    let shown = |typed| -> Vec<_> { fitting(&suggestions, "rad", typed).collect() };
+    assert_eq!(shown("rad").len(), 3);
+    assert_eq!(shown("radioh"), ["radiohead"]);
+    assert!(shown("madonna").is_empty());
+}
+
 /// The search box alone in a headless `Context`, with the state `App` would lend it. What it
 /// asks for is applied the way `search_field` does, and noted.
 struct Harness {

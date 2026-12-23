@@ -24,4 +24,5 @@ Recent searches are kept on this computer and shared with the accounts you sign 
 
 Removing an entry in Moosik also removes it from the account that has it, and Moosik asks
 before clearing the whole list there. Turn either account's sharing off with **Sync recent
-searches** in **Settings → Providers**.
+searches** in **Settings → Providers**. YouTube Music saves every search made while signed in,
+so with its sharing off Moosik searches it signed out.

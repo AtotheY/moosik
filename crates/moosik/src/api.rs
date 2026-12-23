@@ -177,6 +177,10 @@ pub struct Api {
     /// for a refresh, and a failure changes nothing they could notice, so without this each one
     /// tried again — at launch that was one sign-in window (or Keychain prompt) per caller.
     refresh_failed: Mutex<Option<String>>,
+    /// The brand channel the signed-in client browses as.
+    page_id: Mutex<Option<String>>,
+    /// Whether searches go out signed in. YouTube Music saves those to the account.
+    share_searches: std::sync::atomic::AtomicBool,
 }
 
 impl Api {
@@ -194,6 +198,8 @@ impl Api {
             session: Mutex::new(session),
             refresh: Mutex::new(()),
             refresh_failed: Mutex::new(None),
+            page_id: Mutex::new(page_id),
+            share_searches: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -251,6 +257,23 @@ impl Api {
     async fn client_ref(&self) -> Result<ClientRef> {
         if let Some(yt) = self.browser().await? {
             Ok(ClientRef::Browser(yt))
+        } else {
+            Ok(ClientRef::NoAuth(self.noauth().await?))
+        }
+    }
+
+    pub fn set_share_searches(&self, share: bool) {
+        self.share_searches
+            .store(share, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The client for what the listener searches: anonymous when they keep it from the account.
+    async fn search_client(&self) -> Result<ClientRef> {
+        if self
+            .share_searches
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.client_ref().await
         } else {
             Ok(ClientRef::NoAuth(self.noauth().await?))
         }
@@ -388,6 +411,7 @@ impl Api {
     /// it is rebuilt on the next request; everything cached for the previous account is stale.
     pub async fn switch_account(&self, page_id: Option<String>) -> Result<()> {
         *self.http.lock().await = http_client_for(page_id.as_deref())?;
+        *self.page_id.lock().await = page_id;
         // Both derived clients carry the old header; drop them so they rebuild from the new one.
         self.noauth.clear().await;
         self.browser.clear().await;
@@ -507,7 +531,7 @@ impl Api {
     /// If that parse comes back empty, we fall back to the three typed filtered queries this
     /// replaced, so the worst case is the behaviour that shipped before.
     pub async fn search(&self, query: &str) -> Result<model::SearchResults> {
-        let client = self.client_ref().await?;
+        let client = self.search_client().await?;
         let q = query.to_owned();
         let json = match client {
             ClientRef::NoAuth(yt) => run_search_json(&yt, &q).await,
@@ -541,7 +565,7 @@ impl Api {
     /// Autocomplete suggestions for the search field. Works signed out. `ytmapi-rs` already wraps
     /// `music/get_search_suggestions`; this just flattens its formatted runs back to plain text.
     pub async fn suggestions(&self, query: &str) -> Result<Vec<String>> {
-        let client = self.client_ref().await?;
+        let client = self.search_client().await?;
         let items = match client {
             ClientRef::NoAuth(yt) => yt.get_search_suggestions(query).await,
             ClientRef::Browser(yt) => yt.get_search_suggestions(query).await,
@@ -559,35 +583,55 @@ impl Api {
             .collect())
     }
 
-    /// The words last searched in the signed-in account, newest first.
-    pub async fn search_history(&self) -> Result<Vec<innertube::PastSearch>> {
-        let yt = self.search_history_client().await?;
+    /// The words last searched in the signed-in account, newest first, and which account that is
+    /// (see [`account_key`]).
+    pub async fn search_history(&self) -> Result<(u64, Vec<innertube::PastSearch>)> {
+        let (account, yt) = self.search_history_client(None).await?;
         match past_searches(&yt).await {
-            Ok(past) => Ok(past),
+            Ok(past) => Ok((account, past)),
             // The cookie may have gone stale, as in [`Self::history`].
             Err(_) if self.refresh_from_source().await => {
-                past_searches(&self.search_history_client().await?).await
+                let (account, yt) = self.search_history_client(None).await?;
+                Ok((account, past_searches(&yt).await?))
             }
             Err(e) => Err(e),
         }
     }
 
-    async fn search_history_client(&self) -> Result<YtMusic<BrowserToken>> {
-        self.browser()
-            .await?
-            .context("sign in to use the search history")
+    /// The signed-in client and whose it is, or an error when that is not `expected`.
+    async fn search_history_client(
+        &self,
+        expected: Option<u64>,
+    ) -> Result<(u64, YtMusic<BrowserToken>)> {
+        const SIGNED_OUT: &str = "sign in to use the search history";
+        let before = self.account_key().await.context(SIGNED_OUT)?;
+        let yt = self.browser().await?.context(SIGNED_OUT)?;
+        // Building the client can wait for a sign-in or a channel switch to finish.
+        let account = self.account_key().await.context(SIGNED_OUT)?;
+        anyhow::ensure!(
+            account == before && expected.is_none_or(|expected| expected == account),
+            "the YouTube account changed"
+        );
+        Ok((account, yt))
     }
 
-    /// Remove searches from the account signed in now, whichever is by the end: `only` one, or
-    /// all but the ones `kept` names.
+    async fn account_key(&self) -> Option<u64> {
+        let page_id = self.page_id.lock().await.clone();
+        let session = self.session.lock().await;
+        Some(account_key(&session.as_ref()?.cookie, page_id.as_deref()))
+    }
+
+    /// Remove searches from `account`, if it is still the one signed in: `only` one, or all but
+    /// the ones `kept` names.
     pub async fn forget_searches(
         &self,
+        account: Option<u64>,
         only: Option<&str>,
         kept: impl Fn(&str) -> bool,
     ) -> Result<()> {
         /// Each answer only carries the newest, so clearing takes several.
         const ROUNDS: usize = 20;
-        let yt = self.search_history_client().await?;
+        let (_, yt) = self.search_history_client(account).await?;
         for _ in 0..ROUNDS {
             let tokens: Vec<_> = past_searches(&yt)
                 .await?
@@ -621,7 +665,24 @@ impl Api {
         query: &str,
         scope: model::SearchScope,
     ) -> Result<Vec<model::Entry>> {
-        let client = self.client_ref().await?;
+        self.search_scoped_with(self.search_client().await?, query, scope)
+            .await
+    }
+
+    /// Songs for a search Moosik makes itself. Signed out, so the account does not save it among
+    /// the listener's own.
+    pub async fn find_songs(&self, query: &str) -> Result<Vec<model::Entry>> {
+        let client = ClientRef::NoAuth(self.noauth().await?);
+        self.search_scoped_with(client, query, model::SearchScope::Songs)
+            .await
+    }
+
+    async fn search_scoped_with(
+        &self,
+        client: ClientRef,
+        query: &str,
+        scope: model::SearchScope,
+    ) -> Result<Vec<model::Entry>> {
         match scope {
             model::SearchScope::All => Ok(Vec::new()),
             model::SearchScope::Songs => {
@@ -708,7 +769,7 @@ impl Api {
     /// The pre-M5 path: three filtered queries, whose shelves `ytmapi-rs` still parses. Kept as
     /// the fallback for the day the unfiltered response changes shape again.
     async fn search_filtered(&self, query: &str) -> Result<model::SearchResults> {
-        let client = self.client_ref().await?;
+        let client = self.search_client().await?;
         let q = query.to_owned();
         let (songs, artists, albums) = match client {
             ClientRef::NoAuth(yt) => {
@@ -2707,6 +2768,19 @@ fn note_write_failure(op: &str, id: &str, error: &(dyn std::error::Error + 'stat
     }
 }
 
+/// Tells one signed-in account or brand channel from another. Google rotates some of a session's
+/// cookies, but not the one this is made from.
+fn account_key(cookie: &str, page_id: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let id = cookie
+        .split(';')
+        .find_map(|pair| pair.trim().strip_prefix("SAPISID="))
+        .unwrap_or(cookie);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (id, page_id).hash(&mut hasher);
+    hasher.finish()
+}
+
 async fn past_searches(yt: &YtMusic<BrowserToken>) -> Result<Vec<innertube::PastSearch>> {
     let json = yt
         .json_query(GetSearchSuggestionsQuery::new(""))
@@ -3258,6 +3332,17 @@ fn map_playlist_song(s: PlaylistSong) -> Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_is_the_same_through_a_refresh_and_not_across_channels() {
+        let key = account_key("SID=a; SAPISID=one; __Secure-1PSIDTS=old", None);
+        assert_eq!(
+            account_key("__Secure-1PSIDTS=new; SAPISID=one; SID=a", None),
+            key
+        );
+        assert_ne!(account_key("SAPISID=two", None), key);
+        assert_ne!(account_key("SAPISID=one", Some("channel")), key);
+    }
 
     #[tokio::test]
     async fn playlist_picker_reloads_after_session_refresh() {

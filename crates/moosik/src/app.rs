@@ -1542,6 +1542,8 @@ pub struct App {
     /// like `searched`), and where the keyboard cursor sits among them.
     pub(crate) suggestions: Vec<String>,
     pub(crate) suggestions_for: Option<String>,
+    /// The text the suggestions on hand answer, which is behind while newer ones are fetched.
+    pub(crate) suggestions_from: String,
     /// Where the arrow keys have moved the suggestion highlight, if anywhere. `None` — the
     /// state the list opens in — means nothing is highlighted and Enter searches exactly what
     /// was typed, so the first Down reaches the *first* suggestion rather than skipping it.
@@ -2231,6 +2233,7 @@ impl App {
 
         let backend = Backend::new(cc.egui_ctx.clone())?;
         backend.set_audio_quality(settings.quality.format());
+        backend.share_youtube_searches(settings.youtube_search_sync);
         // One handle per process; a failure just means running without OS media controls.
         let hwnd = window_hwnd(cc);
         #[cfg(target_os = "windows")]
@@ -2294,6 +2297,7 @@ impl App {
             query_changed_at: None,
             suggestions: Vec::new(),
             suggestions_for: None,
+            suggestions_from: String::new(),
             suggestion_cursor: None,
             search_history: crate::search_history::load(),
             recent_sync: Default::default(),
@@ -2863,6 +2867,10 @@ impl App {
             || self.settings.card_outline != before.card_outline
         {
             self.repaint_palette(ctx);
+        }
+        if self.settings.youtube_search_sync != before.youtube_search_sync {
+            self.backend
+                .share_youtube_searches(self.settings.youtube_search_sync);
         }
         if self.settings.quality != before.quality {
             self.backend
@@ -6189,6 +6197,10 @@ impl App {
             if std::env::var_os("MOOSIK_HOLD_LOADING").is_some() && event.is_page_load() {
                 continue;
             }
+            // Covers land while the list is open; anything else may have changed the library.
+            if !matches!(event, Event::ImageReady(_) | Event::ImageFailed(..)) {
+                self.library_matches.forget();
+            }
             match &event {
                 Event::ArtistLoaded { id, artist } => {
                     if self.artist_sources.contains(id) {
@@ -6361,6 +6373,7 @@ impl App {
                         && source_revision == self.backend.search_sources_revision()
                     {
                         self.suggestions = items;
+                        self.suggestions_from.clone_from(&query);
                         self.suggestions_for = Some(query);
                         self.suggestion_cursor = None;
                     }
@@ -6391,10 +6404,11 @@ impl App {
                 Event::SpotifyDeviceFailed { account } => self.spotify_device_failed(account),
                 Event::RecentSearches {
                     provider,
+                    account,
                     asked,
                     epoch,
                     searches,
-                } => self.recent_searches_loaded(provider, asked, epoch, searches),
+                } => self.recent_searches_loaded(provider, account, asked, epoch, searches),
                 Event::RecentSearchesFailed { provider } => self.recent_searches_failed(provider),
                 Event::DownloadDone {
                     video_id,

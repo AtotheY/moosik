@@ -27,7 +27,11 @@ pub(super) struct Sync {
 struct Link {
     /// The sign-in the list was last matched to, if it has been yet.
     account: Option<Option<u64>>,
+    /// Whose answer the list was last matched to, for a removal to go to the same account.
+    answered: Option<u64>,
     asked: Option<Instant>,
+    /// When the newest answer taken was asked for.
+    newest: u64,
     /// What was removed here lately.
     gone: Vec<(What, Instant)>,
     cleared: Option<Instant>,
@@ -44,6 +48,15 @@ struct Answer {
 }
 
 impl Link {
+    /// Take an answer in, unless it is for another sign-in or a newer one came first.
+    fn take(&mut self, account: u64, answer: Answer) {
+        if self.account == Some(Some(answer.epoch)) && answer.asked >= self.newest {
+            self.answered = Some(account);
+            self.newest = answer.asked;
+            self.answer = Some(answer);
+        }
+    }
+
     /// Note a search, which is not removed any more if it was.
     fn searched(&mut self, what: &What) {
         self.gone.retain(|(gone, _)| !gone.is(what));
@@ -87,8 +100,15 @@ impl Sync {
 /// The library's matches for what is typed, and what they were found for.
 #[derive(Default)]
 pub(crate) struct Matches {
-    key: (String, usize, Provider),
+    key: Option<(String, Provider)>,
     pub(crate) entries: Vec<Entry>,
+}
+
+impl Matches {
+    /// Find them again the next time they are shown.
+    pub(crate) fn forget(&mut self) {
+        self.key = None;
+    }
 }
 
 /// How well `text` matches: at its start, at the start of a word, or anywhere.
@@ -133,6 +153,33 @@ impl Candidate<'_> {
         }
     }
 
+    fn provider(&self) -> Provider {
+        use crate::model::PlaylistSource;
+        let of = |id: &str| {
+            if id.starts_with("spotify:") {
+                Provider::Spotify
+            } else {
+                Provider::YouTubeMusic
+            }
+        };
+        match self {
+            Self::Song(track) => track.provider(),
+            Self::Artist(artist) => of(&artist.id),
+            Self::Album(album) => of(&album.id),
+            Self::Playlist(playlist) => match playlist.source {
+                PlaylistSource::YouTube => Provider::YouTubeMusic,
+                PlaylistSource::Spotify => Provider::Spotify,
+                PlaylistSource::Local => Provider::Local,
+            },
+        }
+    }
+
+    fn is_twin(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self.title().to_lowercase() == other.title().to_lowercase()
+            && self.by().to_lowercase() == other.by().to_lowercase()
+    }
+
     fn entry(&self) -> Entry {
         match *self {
             Self::Artist(artist) => Entry::Artist(artist.clone()),
@@ -150,7 +197,6 @@ fn best_matches<'a>(
     query: &str,
     preferred: Provider,
 ) -> Vec<Entry> {
-    use crate::source_groups::entry_provider;
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
@@ -163,24 +209,28 @@ fn best_matches<'a>(
         })
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
-    let mut matches: Vec<(String, Entry)> = Vec::new();
-    for (_, candidate) in found {
-        let name = format!("{}\n{}", candidate.title(), candidate.by()).to_lowercase();
-        let entry = candidate.entry();
-        let twin = matches.iter_mut().find(|(other, known)| {
-            *other == name && std::mem::discriminant(known) == std::mem::discriminant(&entry)
-        });
-        if let Some((_, known)) = twin {
-            if entry_provider(&entry) == preferred && entry_provider(known) != preferred {
-                *known = entry;
-            }
-        } else if matches.len() == MATCHES {
+    let mut matches: Vec<(u8, Candidate)> = Vec::new();
+    for (rank, candidate) in found {
+        let last = matches.last().map_or(rank, |(rank, _)| *rank);
+        if matches.len() == MATCHES && rank > last {
+            // The same music has the same rank, so no copy of a match is left.
             break;
-        } else {
-            matches.push((name, entry));
+        }
+        let twin = matches
+            .iter_mut()
+            .find(|(_, known)| known.is_twin(&candidate));
+        if let Some((_, known)) = twin {
+            if candidate.provider() == preferred && known.provider() != preferred {
+                *known = candidate;
+            }
+        } else if matches.len() < MATCHES {
+            matches.push((rank, candidate));
         }
     }
-    matches.into_iter().map(|(_, entry)| entry).collect()
+    matches
+        .into_iter()
+        .map(|(_, candidate)| candidate.entry())
+        .collect()
 }
 
 impl App {
@@ -252,7 +302,7 @@ impl App {
             if in_use {
                 continue;
             }
-            if let Some(answer) = link.answer.take().filter(|answer| answer.epoch == epoch) {
+            if let Some(answer) = link.answer.take() {
                 let searches = link.without_removed(answer.searches);
                 let before = self.search_history.clone();
                 self.search_history.merge(provider, searches, answer.asked);
@@ -266,15 +316,17 @@ impl App {
     pub(super) fn recent_searches_loaded(
         &mut self,
         provider: Provider,
+        account: u64,
         asked: u64,
         epoch: u64,
         searches: Vec<What>,
     ) {
-        self.recent_sync.link(provider).answer = Some(Answer {
+        let answer = Answer {
             asked,
             epoch,
             searches,
-        });
+        };
+        self.recent_sync.link(provider).take(account, answer);
     }
 
     /// An account kept what was to be removed, so it is read again and comes back.
@@ -311,8 +363,8 @@ impl App {
         if spotify {
             let what = What::Opened(opened.clone());
             self.recent_sync.spotify.searched(&what);
-            if self.synced_account(Provider::Spotify).is_some() {
-                self.backend.save_spotify_search(opened.id.clone());
+            if let Some(account) = self.synced_account(Provider::Spotify) {
+                self.backend.save_spotify_search(account, opened.id.clone());
             }
         }
         self.search_history.record_opened(opened);
@@ -377,10 +429,24 @@ impl App {
         };
         let link = self.recent_sync.link(provider);
         link.gone.push((what.clone(), Instant::now()));
-        let since = Arc::clone(&link.since);
-        if self.synced_account(provider).is_some() {
-            let only = Some(name(&what).to_owned());
-            self.backend.forget_recent_searches(provider, only, since);
+        self.forget_in_account(provider, Some(name(&what).to_owned()));
+    }
+
+    /// Remove a recent search from the account the list was matched to, or all of them.
+    fn forget_in_account(&mut self, provider: Provider, only: Option<String>) {
+        if self.synced_account(provider).is_none() {
+            return;
+        }
+        let link = self.recent_sync.link(provider);
+        match (provider, link.account.flatten()) {
+            (Provider::YouTubeMusic, _) => {
+                let (account, since) = (link.answered, Arc::clone(&link.since));
+                self.backend.forget_youtube_searches(account, only, since);
+            }
+            (Provider::Spotify, Some(account)) => {
+                self.backend.forget_spotify_searches(account, only);
+            }
+            _ => {}
         }
     }
 
@@ -409,32 +475,25 @@ impl App {
             link.cleared = Some(Instant::now());
             // A new list, so a clear still running keeps the one it was given.
             link.since = Default::default();
-            let since = Arc::clone(&link.since);
-            self.backend.forget_recent_searches(provider, None, since);
+            self.forget_in_account(provider, None);
         }
     }
 
     /// Find the library's matches for what is typed, once per change to either.
     pub(crate) fn find_library_matches(&mut self) {
-        let library = &self.library;
-        let size = library.songs.items.len()
-            + library.artists.items.len()
-            + library.albums.items.len()
-            + library.playlists.items.len()
-            + self.local_tracks.len();
-        let preferred = self.settings.preferred_provider;
-        let (query, found_in, led_by) = &self.library_matches.key;
-        if *query == self.query && *found_in == size && *led_by == preferred {
+        let key = (self.query.clone(), self.settings.preferred_provider);
+        if self.library_matches.key.as_ref() == Some(&key) {
             return;
         }
+        let library = &self.library;
         let candidates = (library.artists.items.iter().map(Candidate::Artist))
             .chain(library.songs.items.iter().map(Candidate::Song))
             .chain(library.albums.items.iter().map(Candidate::Album))
             .chain(library.playlists.items.iter().map(Candidate::Playlist))
             .chain(self.local_tracks.iter().map(Candidate::Song));
         self.library_matches = Matches {
-            entries: best_matches(candidates, &self.query, preferred),
-            key: (self.query.clone(), size, preferred),
+            entries: best_matches(candidates, &key.0, key.1),
+            key: Some(key),
         };
     }
 }
@@ -488,6 +547,41 @@ mod tests {
         ];
         assert_eq!(found(&songs, "let", Provider::Spotify), [spotify.as_str()]);
         assert_eq!(found(&songs, "let", Provider::YouTubeMusic), ["youtube"]);
+    }
+
+    #[test]
+    fn the_preferred_copy_is_found_past_a_full_list() {
+        let mut songs: Vec<_> = (0..MATCHES + 2)
+            .map(|i| song(&format!("youtube{i}"), &format!("Let {i}"), "Radiohead"))
+            .collect();
+        let spotify = format!("spotify:track:{}", "a".repeat(22));
+        songs.push(song(&spotify, "Let 1", "Radiohead"));
+        let expected = ["youtube0", spotify.as_str(), "youtube2", "youtube3"];
+        assert_eq!(found(&songs, "let", Provider::Spotify), expected);
+    }
+
+    #[test]
+    fn an_older_answer_or_another_sign_ins_is_not_taken() {
+        let answer = |asked, epoch| Answer {
+            asked,
+            epoch,
+            searches: Vec::new(),
+        };
+        let mut link = Link {
+            account: Some(Some(1)),
+            ..Default::default()
+        };
+        link.take(7, answer(20, 1));
+        link.take(8, answer(10, 1));
+        link.take(9, answer(30, 2));
+        assert_eq!(link.answer.as_ref().map(|answer| answer.asked), Some(20));
+        assert_eq!(link.answered, Some(7));
+        link.answer = None;
+        link.take(8, answer(10, 1));
+        assert!(
+            link.answer.is_none(),
+            "an answer older than the last one used"
+        );
     }
 
     #[test]

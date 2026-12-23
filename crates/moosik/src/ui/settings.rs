@@ -1010,7 +1010,7 @@ fn youtube_playback(app: &mut App, ui: &mut egui::Ui) {
             &p,
             "setting-youtube-search-sync",
             "Sync recent searches",
-            "Shares the words you search for with your YouTube Music account.",
+            "Shares the words you search for with your YouTube Music account. When off, Moosik searches signed out.",
             &mut search_sync,
         );
     });

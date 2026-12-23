@@ -185,7 +185,13 @@ pub(crate) fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     let p = app.palette;
     let (pill, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
     let focused = ui.memory(|m| m.has_focus(search_id()));
-    let rows = if focused { rows(app) } else { Vec::new() };
+    let rows = if focused {
+        rows(app)
+    } else {
+        // What is in the library can change until the box is used again.
+        app.library_matches.forget();
+        Vec::new()
+    };
     let out = {
         let App {
             query,
@@ -263,9 +269,7 @@ fn rows(app: &mut App) -> Vec<Row> {
     } else {
         SUGGESTIONS_ABOVE_MATCHES
     };
-    let mut rows: Vec<_> = app
-        .suggestions
-        .iter()
+    let mut rows: Vec<_> = fitting(&app.suggestions, &app.suggestions_from, &app.query)
         .take(suggestions)
         .map(|text| Row::words(Pick::Suggestion, Icon::Search, text))
         .collect();
@@ -690,6 +694,19 @@ fn words(ui: &Ui, p: &Palette, at: egui::Pos2, width: f32, text: &str, typed: &s
         theme::semibold(13.0),
         p.text,
     );
+}
+
+/// The suggestions that go with what is typed now. While newer ones are fetched that is the ones
+/// that still begin with it, so the list neither flickers nor offers something else.
+fn fitting<'a>(
+    suggestions: &'a [String],
+    from: &'a str,
+    typed: &'a str,
+) -> impl Iterator<Item = &'a String> {
+    let current = from == typed;
+    suggestions
+        .iter()
+        .filter(move |text| current || typed_part(text, typed.trim()) > 0)
 }
 
 /// How many bytes of `text` repeat `typed` from its start, or none unless all of it does.

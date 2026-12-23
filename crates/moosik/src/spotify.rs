@@ -380,21 +380,28 @@ pub(crate) async fn recent_searches() -> Result<Vec<Entry>> {
     Ok(items.into_iter().map(entry).collect())
 }
 
-pub(crate) async fn save_recent_search(uri: &str) -> Result<()> {
-    with_transport(&transport().await?, |transport| async move {
+/// The transport of the sign-in `expected` names, or an error when another has replaced it.
+async fn transport_of(expected: u64) -> Result<Transport> {
+    // This waits for a sign-in that is being saved, so it is only checked after.
+    let transport = transport().await?;
+    anyhow::ensure!(account() == expected, "Spotify account changed");
+    Ok(transport)
+}
+
+pub(crate) async fn save_recent_search(account: u64, uri: &str) -> Result<()> {
+    with_transport(&transport_of(account).await?, |transport| async move {
         transport.save_recent_search(uri).await
     })
     .await
 }
 
-/// Remove searches from the account signed in now, whichever is by the end: `only` one, or all
-/// but the ones `kept` names.
-pub(crate) async fn forget_searches(only: Option<&str>, kept: impl Fn(&str) -> bool) -> Result<()> {
+/// Remove searches from `account`, if it is still the one signed in: `only` one, or all of them.
+pub(crate) async fn forget_searches(account: u64, only: Option<&str>) -> Result<()> {
     /// Each answer only carries the newest, so clearing takes several.
     const ROUNDS: usize = 20;
-    let account = transport().await?;
+    let signed_in = transport_of(account).await?;
     let remove = async |uris: &[String]| {
-        with_transport(&account, |transport| async move {
+        with_transport(&signed_in, |transport| async move {
             transport.remove_recent_searches(uris).await
         })
         .await
@@ -403,11 +410,10 @@ pub(crate) async fn forget_searches(only: Option<&str>, kept: impl Fn(&str) -> b
         return remove(&[only.to_owned()]).await;
     }
     for _ in 0..ROUNDS {
-        let mut uris = with_transport(&account, |transport| async move {
+        let uris = with_transport(&signed_in, |transport| async move {
             transport.recent_search_uris().await
         })
         .await?;
-        uris.retain(|uri| !kept(uri));
         if uris.is_empty() {
             return Ok(());
         }
