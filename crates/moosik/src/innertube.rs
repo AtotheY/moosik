@@ -2788,6 +2788,41 @@ fn parse_card(item: &Value) -> Option<Entry> {
     }
 }
 
+/// A search the signed-in account made before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastSearch {
+    pub words: String,
+    /// Removes it from the account's history.
+    pub remove: Option<String>,
+}
+
+/// The past searches YouTube Music offers in an empty search box.
+pub fn parse_search_history(json: &Value) -> Vec<PastSearch> {
+    json["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|section| section["searchSuggestionsSectionRenderer"]["contents"].as_array())
+        .flatten()
+        .filter_map(|item| {
+            let past = item.get("historySuggestionRenderer")?;
+            let words: String = past["suggestion"]["runs"]
+                .as_array()?
+                .iter()
+                .filter_map(|run| run["text"].as_str())
+                .collect();
+            let words = words.trim();
+            (!words.is_empty()).then(|| PastSearch {
+                words: words.to_owned(),
+                remove: past
+                    .pointer("/serviceEndpoint/feedbackEndpoint/feedbackToken")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5732,6 +5767,28 @@ mod tests {
             parse_playlist(&plain).unwrap().description.as_deref(),
             Some("plain text")
         );
+    }
+
+    #[test]
+    fn past_searches_keep_their_order_and_leave_out_guesses() {
+        let past = |text: &str, token: &str| {
+            serde_json::json!({"historySuggestionRenderer": {
+                "suggestion": {"runs": [{"text": text, "bold": true}]},
+                "serviceEndpoint": {"feedbackEndpoint": {"feedbackToken": token}},
+            }})
+        };
+        let json = serde_json::json!({"contents": [{"searchSuggestionsSectionRenderer": {
+            "contents": [
+                past("newest", "t1"),
+                {"searchSuggestionRenderer": {"suggestion": {"runs": [{"text": "a guess"}]}}},
+                past("older", "t2"),
+            ],
+        }}]});
+        let found = parse_search_history(&json);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].words, "newest");
+        assert_eq!(found[1].remove.as_deref(), Some("t2"));
+        assert!(parse_search_history(&serde_json::json!({})).is_empty());
     }
 
     /// An empty shell has no header and no rows: it parses to nothing, which is what sends

@@ -372,6 +372,56 @@ pub(crate) async fn current_device_playback() -> Result<Option<DevicePlayback>> 
     .await
 }
 
+pub(crate) async fn recent_searches() -> Result<Vec<Entry>> {
+    let items = with_transport(&transport().await?, |transport| async move {
+        transport.recent_searches().await
+    })
+    .await?;
+    Ok(items.into_iter().map(entry).collect())
+}
+
+/// The transport of the sign-in `expected` names, or an error when another has replaced it.
+async fn transport_of(expected: u64) -> Result<Transport> {
+    // This waits for a sign-in that is being saved, so it is only checked after.
+    let transport = transport().await?;
+    anyhow::ensure!(account() == expected, "Spotify account changed");
+    Ok(transport)
+}
+
+pub(crate) async fn save_recent_search(account: u64, uri: &str) -> Result<()> {
+    with_transport(&transport_of(account).await?, |transport| async move {
+        transport.save_recent_search(uri).await
+    })
+    .await
+}
+
+/// Remove searches from `account`, if it is still the one signed in: `only` one, or all of them.
+pub(crate) async fn forget_searches(account: u64, only: Option<&str>) -> Result<()> {
+    /// Each answer only carries the newest, so clearing takes several.
+    const ROUNDS: usize = 20;
+    let signed_in = transport_of(account).await?;
+    let remove = async |uris: &[String]| {
+        with_transport(&signed_in, |transport| async move {
+            transport.remove_recent_searches(uris).await
+        })
+        .await
+    };
+    if let Some(only) = only {
+        return remove(&[only.to_owned()]).await;
+    }
+    for _ in 0..ROUNDS {
+        let uris = with_transport(&signed_in, |transport| async move {
+            transport.recent_search_uris().await
+        })
+        .await?;
+        if uris.is_empty() {
+            return Ok(());
+        }
+        remove(&uris).await?;
+    }
+    bail!("Spotify still lists recent searches")
+}
+
 pub async fn remove_playlist_item(playlist_id: &str, uid: &str) -> Result<()> {
     Ok(transport()
         .await?

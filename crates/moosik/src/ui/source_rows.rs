@@ -360,6 +360,13 @@ fn activate(
     let selected = group
         .preferred_index(preferred, explicit_source)
         .unwrap_or(0);
+    if app.current_route() == Route::Search {
+        let artist = combined_artist_route(group).and_then(|route| match route {
+            Route::ArtistGroup { youtube, spotify } => Some((youtube, spotify)),
+            _ => None,
+        });
+        app.note_opened(&group.variants[selected], artist);
+    }
     match &group.variants[selected] {
         Entry::Song(_) | Entry::Video(_) => {
             let Some((queue, queue_index)) =

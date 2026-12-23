@@ -4,13 +4,14 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-usage() { echo "Usage: scripts/ui-check queue | device | app <command> | --list | --help"; }
+usage() { echo "Usage: scripts/ui-check queue | device | search | app <command> | --list | --help"; }
 case "${1:-}" in
-    --list) printf '%s\n' queue device app; exit 0 ;;
+    --list) printf '%s\n' queue device search app; exit 0 ;;
     app) shift; exec ./scripts/ui-session "$@" ;;
     -h|--help) usage; exit 0 ;;
     queue) test_name=ui::upnext::ui_check::queue; states=(empty sparse populated) ;;
     device) test_name=ui::device_bar::ui_check::device; states=(playing long locked) ;;
+    search) test_name=ui::search_box::ui_check::search; states=(recent one-account typing words) ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ $# != 1 ]]; then usage >&2; exit 2; fi
