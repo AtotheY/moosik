@@ -72,19 +72,24 @@ enum Request {
 fn request(
     track: &str,
     follows: Option<&str>,
+    picked: bool,
     current: Option<&Track>,
     selected: &[String],
 ) -> Request {
     let playing = current.map(|current| current.video_id.as_str());
-    if playing == Some(track) {
+    let steps = follows.is_some_and(|from| {
+        playing == Some(from) || selected.iter().any(|selected| selected == from)
+    });
+    if steps && follows == Some(track) {
+        Request::Next
+    } else if playing == Some(track) {
         Request::Current
-    } else if current.is_some_and(|current| !current.is_spotify())
+    } else if !picked
+        && current.is_some_and(|current| !current.is_spotify())
         && selected.first().is_some_and(|selected| selected == track)
     {
         Request::PauseOnly
-    } else if follows.is_some_and(|from| {
-        playing == Some(from) || selected.iter().any(|selected| selected == from)
-    }) {
+    } else if steps {
         Request::Next
     } else {
         Request::Song
@@ -330,23 +335,28 @@ impl App {
                 paused,
                 start,
                 follows,
-            } => self.play_for_spotify(crate::spotify::track(track), paused, start, follows),
+                picked,
+            } => {
+                let track = crate::spotify::track(track);
+                let request = request(
+                    &track.video_id,
+                    follows.as_deref(),
+                    picked,
+                    self.q.current_track(),
+                    &self.spotify_selected,
+                );
+                self.play_for_spotify(track, request, paused, start);
+            }
         }
     }
 
     fn play_for_spotify(
         &mut self,
         track: Track,
+        request: Request,
         paused: bool,
         start: Option<f64>,
-        follows: Option<String>,
     ) {
-        let request = request(
-            &track.video_id,
-            follows.as_deref(),
-            self.q.current_track(),
-            &self.spotify_selected,
-        );
         self.note_spotify_selected(&track.video_id);
         match request {
             Request::Current => {
@@ -512,12 +522,20 @@ mod tests {
         let from = |id: &String| Some(id.clone());
         let read = |track: &str, follows: Option<String>, current: &str, selected: &[&String]| {
             let selected: Vec<_> = selected.iter().map(|id| (*id).clone()).collect();
-            request(track, follows.as_deref(), Some(&song(current)), &selected)
+            request(
+                track,
+                follows.as_deref(),
+                false,
+                Some(&song(current)),
+                &selected,
+            )
         };
         assert_eq!(read(&b, from(&a), &a, &[&a]), Request::Next);
         assert_eq!(read(&b, from(&a), "youtube", &[&a]), Request::Next);
         assert_eq!(read(&c, from(&b), "youtube", &[&b, &a]), Request::Next);
         assert_eq!(read(&c, from(&b), &a, &[&a, &b]), Request::Next);
+        assert_eq!(read(&a, from(&a), &a, &[&a]), Request::Next);
+        assert_eq!(read(&a, from(&a), "youtube", &[&a]), Request::Next);
     }
 
     #[test]
@@ -525,7 +543,7 @@ mod tests {
         let (a, b) = (uri("a"), uri("b"));
         let selected = [b.clone(), a.clone()];
         let read = |track: &str, current: Option<&Track>| {
-            request(track, Some(a.as_str()), current, &selected)
+            request(track, Some(a.as_str()), false, current, &selected)
         };
         assert_eq!(read(&b, Some(&song("youtube"))), Request::PauseOnly);
         assert_eq!(read(&b, Some(&song(&b))), Request::Current);
@@ -535,12 +553,19 @@ mod tests {
     fn a_song_picked_in_spotify_is_a_request() {
         let (a, b) = (uri("a"), uri("b"));
         let selected = [a.clone()];
-        assert_eq!(request(&b, None, Some(&song(&a)), &selected), Request::Song);
+        let read = |track: &str, follows: Option<&str>, picked, current: Option<&Track>| {
+            request(track, follows, picked, current, &selected)
+        };
+        assert_eq!(read(&b, None, false, Some(&song(&a))), Request::Song);
         assert_eq!(
-            request(&b, Some(&uri("z")), Some(&song(&a)), &selected),
+            read(&b, Some(&uri("z")), false, Some(&song(&a))),
             Request::Song
         );
-        assert_eq!(request(&b, None, None, &[]), Request::Song);
+        assert_eq!(read(&b, None, false, None), Request::Song);
+
+        let youtube = song("youtube");
+        assert_eq!(read(&a, None, true, Some(&youtube)), Request::Song);
+        assert_eq!(read(&a, None, false, Some(&youtube)), Request::PauseOnly);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use crate::TrackMetadata;
+use crate::{TrackMetadata, transport::unsigned_number};
 
 /// A command another Spotify client sent to this device.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,12 +24,15 @@ pub enum RemoteCommand {
     /// whether that means switching tracks or just applying the pause state to the
     /// track it already has. `follows` is the uri of the track this one comes after when
     /// it is a step through the songs Moosik gave Spotify, or the radio Spotify adds to
-    /// them; a request for something else has none.
+    /// them; a request for something else has none. It is the same uri when the song is in
+    /// the list twice in a row. `picked` is a song chosen from an album, a playlist or the
+    /// like in a Spotify app.
     Play {
         track: TrackMetadata,
         paused: bool,
         start: Option<f64>,
         follows: Option<String>,
+        picked: bool,
     },
 }
 
@@ -63,8 +66,7 @@ fn replace_state(payload: &Value) -> Vec<RemoteCommand> {
             .get("paused")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let start = payload["seek_to"]
-            .as_u64()
+        let start = unsigned_number(&payload["seek_to"])
             .filter(|ms| *ms < 86_400_000)
             .map(|ms| ms as f64 / 1000.0);
         let state_index = usize::try_from(state_index).ok()?;
@@ -74,15 +76,19 @@ fn replace_state(payload: &Value) -> Vec<RemoteCommand> {
         let tracks = payload.pointer("/state_machine/tracks")?.as_array()?;
         let selected = tracks.get(track_index)?;
         let track = track_metadata(selected)?;
-        let follows = (!requested_context(selected))
+        let picked = picked_context(selected);
+        let follows = (!picked)
             .then(|| previous_track(states, tracks, state))
             .flatten()
-            .filter(|previous| *previous != track.uri);
+            .filter(|previous| {
+                *previous != track.uri || (start.is_none() && enters_state(payload, state))
+            });
         Some(RemoteCommand::Play {
             track,
             paused,
             start,
             follows,
+            picked,
         })
     })();
     parsed.into_iter().collect()
@@ -90,7 +96,7 @@ fn replace_state(payload: &Value) -> Vec<RemoteCommand> {
 
 /// Whether a track plays from something picked in a Spotify app. Moosik only ever hands
 /// Spotify single tracks and plain lists of them.
-fn requested_context(track: &Value) -> bool {
+fn picked_context(track: &Value) -> bool {
     track
         .pointer("/metadata/context_uri")
         .and_then(Value::as_str)
@@ -101,6 +107,15 @@ fn requested_context(track: &Value) -> bool {
                 "album" | "artist" | "collection" | "playlist" | "show" | "user"
             )
         })
+}
+
+/// Whether the command moves the device to `state` rather than changing the song it is
+/// already on there. The only way to tell two copies of a song in a row apart.
+fn enters_state(payload: &Value, state: &Value) -> bool {
+    payload
+        .pointer("/prev_state_ref/state_id")
+        .and_then(Value::as_str)
+        .is_some_and(|from| state["state_id"].as_str().is_some_and(|to| to != from))
 }
 
 /// The uri of the track before `state`, by the state machine's own way back.
@@ -212,6 +227,7 @@ mod tests {
                 paused: false,
                 start: None,
                 follows: None,
+                picked: false,
             }]
         );
     }
@@ -235,6 +251,7 @@ mod tests {
                 paused: true,
                 start: Some(90.0),
                 follows: None,
+                picked: false,
             }]
         );
     }
@@ -268,6 +285,27 @@ mod tests {
         machine["states"][1]["transitions"] = json!({"show_prev": {"state_index": 0}});
         machine["tracks"][1]["metadata"]["context_uri"] =
             json!("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M");
+        assert_eq!(follows(&payload), None);
+        assert!(matches!(
+            commands(&payload)[..],
+            [RemoteCommand::Play { picked: true, .. }]
+        ));
+    }
+
+    #[test]
+    fn the_same_song_twice_in_a_row_follows_itself_only_when_entered() {
+        let uri = "spotify:track:3TO7bbrUKrOSPGRTB5MeCz";
+        let mut payload = replace_state(uri, false);
+        payload["state_machine"]["states"][1]["transitions"] =
+            json!({"show_prev": {"state_index": 0}});
+        payload["prev_state_ref"] = json!({"state_id": "other"});
+        assert_eq!(follows(&payload).as_deref(), Some(uri));
+
+        payload["seek_to"] = json!("0");
+        assert_eq!(follows(&payload), None);
+
+        payload["seek_to"] = Value::Null;
+        payload["prev_state_ref"] = json!({"state_id": "wanted"});
         assert_eq!(follows(&payload), None);
     }
 

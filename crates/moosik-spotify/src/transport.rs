@@ -56,10 +56,66 @@ struct Inner {
     verification_sequence: AtomicU64,
     dealer: Mutex<Option<std::sync::Arc<crate::dealer::Dealer>>>,
     presence: Mutex<Option<String>>,
-    /// Plays this transport asked for whose state Spotify has not sent back yet.
-    own_plays: std::sync::Mutex<Vec<(String, Instant)>>,
+    own_plays: std::sync::Mutex<OwnPlays>,
     /// The last track looked up for another device.
     device_track: std::sync::Mutex<Option<TrackMetadata>>,
+}
+
+/// The plays this transport asked for, to know their state when Spotify sends it back.
+#[derive(Default)]
+struct OwnPlays {
+    waiting: Vec<OwnPlay>,
+    /// The last one Spotify sent back.
+    last: Option<String>,
+}
+
+struct OwnPlay {
+    uri: String,
+    asked: Instant,
+    /// Given up before Spotify answered, so it may never have arrived.
+    abandoned: bool,
+}
+
+/// A play request in flight. Dropped before it is sent, its play counts as abandoned.
+struct PlayRequest<'a> {
+    own_plays: &'a std::sync::Mutex<OwnPlays>,
+    asked: Instant,
+    sent: bool,
+}
+
+impl<'a> PlayRequest<'a> {
+    fn new(own_plays: &'a std::sync::Mutex<OwnPlays>, uri: &str) -> Self {
+        let asked = Instant::now();
+        let request = Self {
+            own_plays,
+            asked,
+            sent: false,
+        };
+        request.plays().waiting.push(OwnPlay {
+            uri: uri.to_owned(),
+            asked,
+            abandoned: false,
+        });
+        request
+    }
+
+    fn plays(&self) -> std::sync::MutexGuard<'a, OwnPlays> {
+        self.own_plays.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn refused(&self) {
+        self.plays().waiting.retain(|play| play.asked != self.asked);
+    }
+}
+
+impl Drop for PlayRequest<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            for play in &mut self.plays().waiting {
+                play.abandoned |= play.asked == self.asked;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -717,13 +773,7 @@ impl Transport {
     }
 
     async fn request_play(&self, uri: &str, upcoming: &[String]) -> Result<()> {
-        let own_plays = || {
-            self.inner
-                .own_plays
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        };
-        own_plays().push((uri.to_owned(), Instant::now()));
+        let mut request = PlayRequest::new(&self.inner.own_plays, uri);
         let mut sent = self.send_play(uri, upcoming).await;
         if !upcoming.is_empty()
             && let Err(Error::Http {
@@ -733,11 +783,10 @@ impl Transport {
         {
             sent = self.send_play(uri, &[]).await;
         }
-        if sent.is_err() {
-            let mut own_plays = own_plays();
-            if let Some(index) = own_plays.iter().rposition(|(own, _)| own == uri) {
-                own_plays.remove(index);
-            }
+        match sent {
+            Ok(()) => request.sent = true,
+            Err(Error::Http { .. }) => request.refused(),
+            Err(_) => {}
         }
         sent
     }
@@ -759,13 +808,15 @@ impl Transport {
 
     /// Whether `command` is Spotify sending back a play this transport asked for, or a
     /// state from before that play, rather than something another app wants. Each play's
-    /// state is only expected once, and a pause or a seek is never part of it.
+    /// state is only expected once, and a pause or a seek is never part of it. Another song
+    /// picked in a Spotify app is always wanted.
     pub fn is_own_play(&self, command: &RemoteCommand) -> bool {
         let RemoteCommand::Play {
             track,
             paused,
             start,
             follows,
+            picked,
         } = command
         else {
             return false;
@@ -775,14 +826,21 @@ impl Transport {
             .own_plays
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        own_plays.retain(|(_, asked)| asked.elapsed() < OWN_PLAY_ECHO);
-        if let Some(index) = own_plays.iter().position(|(uri, _)| *uri == track.uri) {
-            own_plays.drain(..=index);
+        let OwnPlays { waiting, last } = &mut *own_plays;
+        waiting.retain(|play| play.asked.elapsed() < OWN_PLAY_ECHO);
+        if let Some(index) = waiting.iter().position(|play| play.uri == track.uri) {
+            waiting.drain(..=index);
+            *last = Some(track.uri.clone());
             return !paused && start.is_none_or(|start| start == 0.0);
         }
-        own_plays
-            .last()
-            .is_some_and(|(uri, _)| follows.as_ref() != Some(uri))
+        let Some(next) = waiting.iter().rev().find(|play| !play.abandoned) else {
+            return false;
+        };
+        !picked
+            && match follows {
+                Some(from) => *from != next.uri,
+                None => last.as_ref() == Some(&track.uri),
+            }
     }
 
     pub async fn report_playback(
@@ -1247,6 +1305,7 @@ impl Transport {
             .own_plays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .waiting
             .clear();
         Ok(events)
     }
@@ -2605,19 +2664,17 @@ mod tests {
             paused: false,
             start: None,
             follows: follows.map(str::to_owned),
+            picked: false,
         }
     }
 
     #[test]
     fn spotify_sending_back_moosiks_own_play_is_not_a_request() {
         let transport = transport(u64::MAX);
-        let asked = |uri: &str| {
-            let mut own_plays = transport.inner.own_plays.lock().unwrap();
-            own_plays.push((uri.to_owned(), Instant::now()));
-        };
+        let ask = |uri: &str| PlayRequest::new(&transport.inner.own_plays, uri).sent = true;
         assert!(!transport.is_own_play(&play("a", None)));
 
-        asked("a");
+        ask("a");
         assert!(!transport.is_own_play(&RemoteCommand::Pause(true)));
         assert!(transport.is_own_play(&play("a", None)));
         assert!(!transport.is_own_play(&play("a", None)));
@@ -2627,28 +2684,60 @@ mod tests {
             (false, Some(90.0), false),
             (false, Some(0.0), true),
         ] {
-            asked("a");
+            ask("a");
             let command = RemoteCommand::Play {
                 track: metadata(&json!({}), "a"),
                 paused,
                 start,
                 follows: None,
+                picked: false,
             };
             assert_eq!(transport.is_own_play(&command), own);
         }
 
-        asked("a");
-        asked("b");
-        assert!(transport.is_own_play(&play("older", None)));
-        assert!(!transport.is_own_play(&play("c", Some("b"))));
-        assert!(transport.is_own_play(&play("b", None)));
-        assert!(!transport.is_own_play(&play("older", None)));
+        ask("b");
+        ask("c");
+        assert!(transport.is_own_play(&play("a", None)));
+        assert!(transport.is_own_play(&play("d", Some("a"))));
+        assert!(!transport.is_own_play(&play("d", Some("c"))));
+        assert!(transport.is_own_play(&play("c", None)));
+        assert!(!transport.is_own_play(&play("a", None)));
 
         let long_ago = Instant::now().checked_sub(OWN_PLAY_ECHO).unwrap();
-        let mut own_plays = transport.inner.own_plays.lock().unwrap();
-        own_plays.push(("a".to_owned(), long_ago));
-        drop(own_plays);
-        assert!(!transport.is_own_play(&play("b", None)));
+        ask("a");
+        transport.inner.own_plays.lock().unwrap().waiting[0].asked = long_ago;
+        assert!(!transport.is_own_play(&play("d", Some("b"))));
+    }
+
+    #[test]
+    fn a_song_chosen_while_moosiks_own_play_is_in_flight_is_kept() {
+        let transport = transport(u64::MAX);
+        let ask = |uri: &str| PlayRequest::new(&transport.inner.own_plays, uri).sent = true;
+        ask("a");
+        assert!(transport.is_own_play(&play("a", None)));
+        ask("b");
+        assert!(!transport.is_own_play(&play("other", None)));
+        assert!(transport.is_own_play(&play("a", None)));
+        let picked = RemoteCommand::Play {
+            track: metadata(&json!({}), "a"),
+            paused: false,
+            start: None,
+            follows: None,
+            picked: true,
+        };
+        assert!(!transport.is_own_play(&picked));
+        assert!(transport.is_own_play(&play("b", None)));
+    }
+
+    #[test]
+    fn a_play_given_up_only_answers_for_itself() {
+        let transport = transport(u64::MAX);
+        PlayRequest::new(&transport.inner.own_plays, "a").sent = true;
+        assert!(transport.is_own_play(&play("a", None)));
+        drop(PlayRequest::new(&transport.inner.own_plays, "b"));
+        assert!(!transport.is_own_play(&play("c", Some("a"))));
+        assert!(!transport.is_own_play(&play("a", None)));
+        assert!(transport.is_own_play(&play("b", None)));
     }
 
     #[test]
