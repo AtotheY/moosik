@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use moosik_spotify::{
-    CatalogItem, CatalogTrack, PlaylistSummary, TrackMetadata, Transport, WebSession,
+    CatalogItem, CatalogTrack, DeviceCommand, DevicePlayback, PlaylistSummary, TrackMetadata,
+    Transport, WebSession,
 };
 use tokio::sync::{Mutex, watch};
 
@@ -353,6 +354,20 @@ pub async fn playlist_more(token: &str) -> Result<crate::innertube::Page> {
 pub async fn set_track_liked(uri: &str, liked: bool) -> Result<()> {
     with_transport(&transport().await?, |transport| async move {
         transport.set_track_liked(uri, liked).await
+    })
+    .await
+}
+
+pub(crate) async fn control_device(device_id: &str, command: DeviceCommand) -> Result<()> {
+    with_transport(&transport().await?, |transport| async move {
+        transport.control_device(device_id, command).await
+    })
+    .await
+}
+
+pub(crate) async fn current_device_playback() -> Result<Option<DevicePlayback>> {
+    with_transport(&transport().await?, |transport| async move {
+        transport.current_device_playback().await
     })
     .await
 }
@@ -791,6 +806,7 @@ pub async fn play(
     handle: crate::spotify_drm::Handle,
     volume: f64,
     start_at: Option<f64>,
+    upcoming: &[String],
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let result = match transport().await {
@@ -799,7 +815,8 @@ pub async fn play(
                 elapsed_ms = started.elapsed().as_millis(),
                 "Spotify transport ready"
             );
-            crate::spotify_drm::play(transport, uri, handle.clone(), volume, start_at).await
+            crate::spotify_drm::play(transport, uri, handle.clone(), volume, start_at, upcoming)
+                .await
         }
         Err(error) => Err(error),
     };

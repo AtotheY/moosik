@@ -972,8 +972,9 @@ pub async fn play(
     handle: Handle,
     volume: f64,
     start_at: Option<f64>,
+    upcoming: &[String],
 ) -> Result<()> {
-    let result = start(transport, uri, handle.clone(), volume, start_at).await;
+    let result = start(transport, uri, handle.clone(), volume, start_at, upcoming).await;
     if let Err(error) = &result {
         if matches!(
             error.downcast_ref::<moosik_spotify::Error>(),
@@ -1000,6 +1001,7 @@ async fn start(
     handle: Handle,
     volume: f64,
     start_at: Option<f64>,
+    upcoming: &[String],
 ) -> Result<()> {
     ensure!(
         cfg!(target_os = "windows"),
@@ -1018,7 +1020,7 @@ async fn start(
         let started = Instant::now();
         let (track, transport) =
             crate::spotify::with_transport(&transport, |transport| async move {
-                let track = transport.prepare_for_playback(uri).await?;
+                let track = transport.prepare_for_playback(uri, upcoming).await?;
                 Ok((track, transport))
             })
             .await?;

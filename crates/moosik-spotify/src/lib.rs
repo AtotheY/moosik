@@ -1,6 +1,7 @@
 mod artwork;
 mod browse;
 mod dealer;
+mod devices;
 mod model;
 mod proto;
 mod remote;
@@ -15,6 +16,7 @@ pub use browse::{
     resource_uri,
 };
 pub use dealer::DealerMessage;
+pub use devices::{DeviceCommand, DevicePlayback, is_cluster_uri};
 pub use model::AccountProfile;
 pub use remote::{RemoteCommand, commands as remote_commands, is_command_uri};
 

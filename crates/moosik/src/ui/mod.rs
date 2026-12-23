@@ -8,6 +8,7 @@ pub mod artist_sources;
 pub mod charts;
 mod collection_gallery;
 pub mod crash;
+pub(crate) mod device_bar;
 pub mod explore;
 pub mod fullscreen;
 pub mod help;
@@ -3737,12 +3738,17 @@ pub(crate) mod tips {
         }
     }
 
+    pub(crate) fn show_device(name: &str) -> String {
+        format!("Show what’s playing on {name}")
+    }
+
     pub(crate) fn mute(muted: bool) -> &'static str {
         if muted { "Unmute (M)" } else { "Mute (M)" }
     }
 
     pub(crate) const PREVIOUS: &str = "Previous (Up)";
     pub(crate) const NEXT: &str = "Next (Down)";
+    pub(crate) const HIDE_DEVICE: &str = "Show Moosik’s player";
     pub(crate) const QUEUE: &str = "Queue";
     pub(crate) const LYRICS: &str = "Lyrics";
     pub(crate) const HISTORY: &str = "History";

@@ -5,7 +5,9 @@
 //! currently is, what has been fetched for it, and how playback advances.
 
 mod captions;
+mod spotify_device;
 mod together;
+pub(crate) use spotify_device::{DeviceAction, SpotifyDevice};
 pub(crate) use together::Member as SessionMember;
 pub(crate) use together::video as youtube_link;
 
@@ -1817,6 +1819,9 @@ pub struct App {
     radio_loading: bool,
     mix_tune_request: u64,
     spotify_autoplay: Option<SpotifyAutoplay>,
+    spotify_device: Option<SpotifyDevice>,
+    /// The songs Spotify last had this device on, newest first: see [`spotify_device`].
+    spotify_selected: Vec<String>,
     /// The Up Next panel is open.
     pub(crate) upnext_open: bool,
     pub(crate) queue_undo: Option<(u64, crate::queue::EditSnapshot, Option<Radio>)>,
@@ -2412,6 +2417,8 @@ impl App {
             radio_loading: false,
             mix_tune_request: 0,
             spotify_autoplay: None,
+            spotify_device: None,
+            spotify_selected: Vec::new(),
             upnext_open: queue,
             queue_undo: None,
             lyrics_open: lyrics,
@@ -2634,27 +2641,27 @@ impl App {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            self.toggle_playback();
+            self.press_play_pause();
         }
         if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::ArrowUp)) {
-            self.skip(-1);
+            self.press_skip(-1);
         }
         if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::ArrowDown)) {
-            self.skip(1);
+            self.press_skip(1);
         }
         // Ctrl+↑/↓, Spotify's volume keys. macOS has them as ⌘↑/↓ in its menu bar
         // (`poll_menu_bar`), which already acts on the press.
         #[cfg(not(target_os = "macos"))]
         {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::ArrowUp)) {
-                self.nudge_volume(VOLUME_STEP);
+                self.press_volume(VOLUME_STEP);
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::ArrowDown)) {
-                self.nudge_volume(-VOLUME_STEP);
+                self.press_volume(-VOLUME_STEP);
             }
         }
         if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
-            self.toggle_mute();
+            self.press_mute();
         }
         // ⌘M and ⌘W are the Window menu's on macOS (`menu_bar`), as in every Mac app.
         // The fullscreen view: F opens and closes it, Escape closes the queue drawer and then
@@ -3116,12 +3123,12 @@ impl App {
                 self.show_window(ctx);
             }
             match command {
-                Command::PlayPause => self.toggle_playback(),
-                Command::Next => self.skip(1),
-                Command::Previous => self.skip(-1),
-                Command::VolumeUp => self.nudge_volume(VOLUME_STEP),
-                Command::VolumeDown => self.nudge_volume(-VOLUME_STEP),
-                Command::Mute => self.toggle_mute(),
+                Command::PlayPause => self.press_play_pause(),
+                Command::Next => self.press_skip(1),
+                Command::Previous => self.press_skip(-1),
+                Command::VolumeUp => self.press_volume(VOLUME_STEP),
+                Command::VolumeDown => self.press_volume(-VOLUME_STEP),
+                Command::Mute => self.press_mute(),
                 Command::Shuffle => self.toggle_shuffle(),
                 Command::Repeat => self.cycle_repeat(),
                 Command::Home => self.navigate(Route::Home),
@@ -4088,6 +4095,9 @@ impl App {
         start_at: Option<f64>,
     ) -> u64 {
         self.pause_on_start = false;
+        if track.is_spotify() {
+            self.note_spotify_selected(&track.video_id);
+        }
         self.captions = Default::default();
         if let Some(player) = &self.player {
             player.hide_captions();
@@ -4139,12 +4149,16 @@ impl App {
         // An audio-only track cannot stay in the video view.
         self.video_open = false;
         self.play_is_video = false;
+        let upcoming_spotify = self
+            .q
+            .upcoming_spotify_tracks(self.repeat, self.radio.as_ref().map(|r| &r.chosen));
         self.backend.play(
             track,
             handle,
             volume,
             self.settings.normalise_volume,
             start_at,
+            upcoming_spotify,
         )
     }
 
@@ -4185,6 +4199,9 @@ impl App {
     /// Pause or resume, or start the queue if nothing has played yet.
     pub(crate) fn toggle_playback(&mut self) {
         self.note_playback_choice();
+        if !self.playback_started || self.now.paused {
+            self.show_device(false);
+        }
         match (&self.player, self.playback_started) {
             (Some(pl), true) => {
                 self.spotify_pause = SpotifyPause::None;
@@ -4203,9 +4220,7 @@ impl App {
         }
         if !self.playback_started {
             if self.now.resolving {
-                // Held until the track starts. A resume while loading does not cancel it:
-                // Spotify echoes Moosik's own play of the track back as one.
-                self.pause_on_start |= paused;
+                self.pause_on_start = paused;
             } else if !paused {
                 self.toggle_playback();
             }
@@ -4216,60 +4231,10 @@ impl App {
         {
             player.set_paused(paused);
             self.spotify_pause = SpotifyPause::None;
+            if !paused {
+                self.show_device(false);
+            }
             self.note_playback_choice();
-        }
-    }
-
-    /// A control another Spotify app sent this device: pause/resume, seek, volume, or
-    /// a play request. A play request for the track already playing just applies the
-    /// requested pause state and position; anything else is a song request and takes
-    /// over the queue, the way a play from the Spotify app would. A command that arrived
-    /// for an account since signed out of is dropped.
-    fn apply_spotify_remote(&mut self, command: moosik_spotify::RemoteCommand, account: u64) {
-        if !crate::spotify::is_signed_in() || account != crate::spotify::account() {
-            return;
-        }
-        match command {
-            moosik_spotify::RemoteCommand::Pause(paused) => {
-                self.set_media_paused(paused);
-            }
-            moosik_spotify::RemoteCommand::Seek(seconds) => {
-                if let Some(player) = &self.player {
-                    player.seek(seconds);
-                }
-            }
-            moosik_spotify::RemoteCommand::Volume(percent) => {
-                self.set_user_volume(percent.clamp(0.0, 100.0));
-            }
-            moosik_spotify::RemoteCommand::Play {
-                track,
-                paused,
-                start,
-            } => {
-                let track = crate::spotify::track(track);
-                if self
-                    .q
-                    .current_track()
-                    .is_some_and(|current| current.video_id == track.video_id)
-                {
-                    self.set_media_paused(paused);
-                    if let Some(start) = start
-                        && let Some(player) = &self.player
-                    {
-                        player.seek(start);
-                    }
-                    return;
-                }
-                self.choose_personal_playback();
-                let tracks = vec![track];
-                let radio = Radio::pending(&tracks);
-                self.replace_queue(tracks, 0, radio);
-                self.spotify_pause = SpotifyPause::None;
-                self.q
-                    .set_resume(start.filter(|start| *start > 0.0).map(|start| (0, start)));
-                self.play_index_restore(0);
-                self.pause_on_start = paused;
-            }
         }
     }
 
@@ -6421,6 +6386,10 @@ impl App {
                 Event::SpotifyRemote { command, account } => {
                     self.apply_spotify_remote(command, account);
                 }
+                Event::SpotifyDevice { playback, account } => {
+                    self.note_spotify_device(playback.map(|playback| *playback), account);
+                }
+                Event::SpotifyDeviceFailed { account } => self.spotify_device_failed(account),
                 Event::DownloadDone {
                     video_id,
                     path,
@@ -8060,6 +8029,7 @@ impl App {
 
     /// Make `tracks` the queue, with `radio` as its river, and play `index`.
     fn start_queue(&mut self, tracks: Vec<Track>, index: usize, radio: Option<Radio>) {
+        self.show_device(false);
         self.replace_queue(tracks, index, radio);
         self.play_index_restore(index);
     }
@@ -8367,15 +8337,7 @@ impl App {
             }
             SpotifyAutoplayState::Ready(next) => {
                 if let Some(track) = next.take() {
-                    let index = self.q.len();
-                    self.q.insert(
-                        index,
-                        *track,
-                        Slot::Next(0),
-                        self.radio.as_ref().map(|r| &r.chosen),
-                    );
-                    self.play_index(index);
-                    self.q.trim_played_prefix();
+                    self.play_after_queue(*track);
                 }
             }
             SpotifyAutoplayState::RetryAt(_) | SpotifyAutoplayState::Failed => {}
@@ -9370,6 +9332,7 @@ impl App {
     /// A guest choosing music locally hands playback back to their personal queue.
     fn choose_personal_playback(&mut self) {
         self.note_playback_choice();
+        self.show_device(false);
         if self.following() {
             self.leave_room();
             self.toast("Left listening session");
@@ -10984,7 +10947,13 @@ impl eframe::App for App {
                         .fill(Color32::TRANSPARENT)
                         .inner_margin(egui::Margin::symmetric(g + 6, 0)),
                 )
-                .show(ui, |ui| ui::player_bar::player_bar(self, ui));
+                .show(ui, |ui| {
+                    if self.shown_device().is_some() {
+                        ui::device_bar::device_bar(self, ui);
+                    } else {
+                        ui::player_bar::player_bar(self, ui);
+                    }
+                });
 
             // Resizable by its inner edge, within limits: narrower cuts playlist names to nothing,
             // wider takes the page's room for no gain. egui keeps the dragged width in its own
