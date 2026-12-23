@@ -187,12 +187,19 @@ pub(crate) fn prioritize_entries(items: &mut Vec<Entry>, preferred: Option<Provi
     let (primary_entries, other_entries): (Vec<_>, Vec<_>) = std::mem::take(items)
         .into_iter()
         .partition(|entry| entry_provider(entry) == primary);
-    let mut primary = primary_entries.into_iter();
-    for other in other_entries {
-        items.extend(primary.by_ref().take(weight));
+    *items = lead_with(primary_entries, other_entries, weight);
+}
+
+/// Combine two lists, `weight` of the first for each one of the second.
+pub(crate) fn lead_with<T>(first: Vec<T>, others: Vec<T>, weight: usize) -> Vec<T> {
+    let mut items = Vec::with_capacity(first.len() + others.len());
+    let mut first = first.into_iter();
+    for other in others {
+        items.extend(first.by_ref().take(weight));
         items.push(other);
     }
-    items.extend(primary);
+    items.extend(first);
+    items
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

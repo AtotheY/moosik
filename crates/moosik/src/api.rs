@@ -27,6 +27,7 @@ use ytmapi_rs::parse::{
     PlaylistItem, PlaylistSong, ProcessedResult, SearchResultSong,
 };
 use ytmapi_rs::query::AddHistoryItemQuery;
+use ytmapi_rs::query::GetSearchSuggestionsQuery;
 use ytmapi_rs::query::SearchQuery;
 use ytmapi_rs::query::search::BasicSearch;
 use ytmapi_rs::query::search::{AlbumsFilter, FilteredSearch, FilteredSearchType};
@@ -556,6 +557,58 @@ impl Api {
             })
             .filter(|s| !s.is_empty())
             .collect())
+    }
+
+    /// The words last searched in the signed-in account, newest first.
+    pub async fn search_history(&self) -> Result<Vec<innertube::PastSearch>> {
+        let yt = self.search_history_client().await?;
+        match past_searches(&yt).await {
+            Ok(past) => Ok(past),
+            // The cookie may have gone stale, as in [`Self::history`].
+            Err(_) if self.refresh_from_source().await => {
+                past_searches(&self.search_history_client().await?).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn search_history_client(&self) -> Result<YtMusic<BrowserToken>> {
+        self.browser()
+            .await?
+            .context("sign in to use the search history")
+    }
+
+    /// Remove searches from the account signed in now, whichever is by the end: `only` one, or
+    /// all but the ones `kept` names.
+    pub async fn forget_searches(
+        &self,
+        only: Option<&str>,
+        kept: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        /// Each answer only carries the newest, so clearing takes several.
+        const ROUNDS: usize = 20;
+        let yt = self.search_history_client().await?;
+        for _ in 0..ROUNDS {
+            let tokens: Vec<_> = past_searches(&yt)
+                .await?
+                .into_iter()
+                .filter(|past| match only {
+                    Some(only) => past.words.to_lowercase() == only.trim().to_lowercase(),
+                    None => !kept(&past.words),
+                })
+                .filter_map(|past| past.remove)
+                .collect();
+            if tokens.is_empty() {
+                return Ok(());
+            }
+            yt.json_query(FeedbackQuery { tokens })
+                .await
+                .context("could not change the search history")?;
+            if only.is_some() {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("YouTube Music still lists recent searches")
     }
 
     /// A dedicated, category-specific search — never called for [`model::SearchScope::All`],
@@ -1722,7 +1775,7 @@ impl Api {
     /// carries anything the page did not hand it.
     pub async fn feedback(&self, token: &str) -> Result<()> {
         let query = FeedbackQuery {
-            token: token.to_owned(),
+            tokens: vec![token.to_owned()],
         };
         let json = match self.client_ref().await? {
             ClientRef::NoAuth(_) => anyhow::bail!("sign in to save songs"),
@@ -2159,10 +2212,10 @@ impl ytmapi_rs::query::PostQuery for LikeQuery {
     }
 }
 
-/// A library write: `feedback` with one feedback token. The token comes from the row's own
-/// bookmark toggle, so saving and removing are the same call with different tokens.
+/// A write by `feedback` token: a library row's own bookmark toggle, so saving and removing are
+/// the same call with different tokens, or a past search's remove button.
 struct FeedbackQuery {
-    token: String,
+    tokens: Vec<String>,
 }
 
 impl ytmapi_rs::parse::ParseFrom<FeedbackQuery> for RawBrowse {
@@ -2179,7 +2232,7 @@ impl<A: AuthToken> ytmapi_rs::query::Query<A> for FeedbackQuery {
 impl ytmapi_rs::query::PostQuery for FeedbackQuery {
     fn header(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut body = serde_json::Map::new();
-        body.insert("feedbackTokens".to_owned(), serde_json::json!([self.token]));
+        body.insert("feedbackTokens".to_owned(), serde_json::json!(self.tokens));
         body
     }
 
@@ -2652,6 +2705,18 @@ fn note_write_failure(op: &str, id: &str, error: &(dyn std::error::Error + 'stat
         }
         Err(e) => tracing::warn!(error = %e, "could not encode the failure dump"),
     }
+}
+
+async fn past_searches(yt: &YtMusic<BrowserToken>) -> Result<Vec<innertube::PastSearch>> {
+    let json = yt
+        .json_query(GetSearchSuggestionsQuery::new(""))
+        .await
+        .map(ytmapi_rs::json::Json::into_inner)
+        .context("could not read the search history")?;
+    if innertube::looks_signed_out(&json) {
+        anyhow::bail!("YouTube answered the search history signed out");
+    }
+    Ok(innertube::parse_search_history(&json))
 }
 
 /// The raw JSON for a search, so [`crate::innertube`] can read the shape `ytmapi-rs` cannot.

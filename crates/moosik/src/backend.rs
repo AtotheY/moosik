@@ -153,6 +153,18 @@ pub enum Event {
         playback: Option<Box<DevicePlayback>>,
         account: u64,
     },
+    /// What an account had as its recent searches at `asked`, in Unix milliseconds. `epoch` is
+    /// the account's.
+    RecentSearches {
+        provider: Provider,
+        asked: u64,
+        epoch: u64,
+        searches: Vec<crate::search_history::What>,
+    },
+    /// An account did not take a change to its recent searches.
+    RecentSearchesFailed {
+        provider: Provider,
+    },
     /// Another Spotify device did not take a control.
     SpotifyDeviceFailed {
         account: u64,
@@ -1446,6 +1458,28 @@ async fn search_suggestions(
     Ok(items)
 }
 
+async fn recent_searches(
+    api: &Api,
+    provider: Provider,
+) -> anyhow::Result<Vec<crate::search_history::What>> {
+    use crate::search_history::{Opened, What};
+    Ok(match provider {
+        Provider::YouTubeMusic => api
+            .search_history()
+            .await?
+            .into_iter()
+            .map(|past| What::Words(past.words))
+            .collect(),
+        Provider::Spotify => crate::spotify::recent_searches()
+            .await?
+            .iter()
+            .filter_map(Opened::from_entry)
+            .map(What::Opened)
+            .collect(),
+        Provider::Local => Vec::new(),
+    })
+}
+
 #[derive(Default)]
 struct LibrarySongsRequest {
     active: Option<tokio::task::AbortHandle>,
@@ -2176,6 +2210,68 @@ impl Backend {
                 },
             };
             Self::emit_browse(&tx, &ctx, epoch, event);
+        });
+    }
+
+    pub fn fetch_recent_searches(&self, provider: Provider, epoch: u64) {
+        let asked = crate::search_history::now_ms();
+        let (tx, ctx, api) = (self.tx.clone(), self.ctx.clone(), Arc::clone(&self.api));
+        self.rt.spawn(async move {
+            match recent_searches(&api, provider).await {
+                Ok(searches) => Self::emit(
+                    &tx,
+                    &ctx,
+                    Event::RecentSearches {
+                        provider,
+                        asked,
+                        epoch,
+                        searches,
+                    },
+                ),
+                Err(error) => debug!(
+                    provider = provider.name(),
+                    error = %format!("{error:#}"),
+                    "recent searches unavailable"
+                ),
+            }
+        });
+    }
+
+    pub fn save_spotify_search(&self, uri: String) {
+        self.rt.spawn(async move {
+            if let Err(error) = crate::spotify::save_recent_search(&uri).await {
+                debug!(error = %format!("{error:#}"), "Spotify recent search not saved");
+            }
+        });
+    }
+
+    /// Remove one recent search from the account that keeps it, or all of them. `since` collects
+    /// what is searched while they are being cleared, which stays.
+    pub fn forget_recent_searches(
+        &self,
+        provider: Provider,
+        only: Option<String>,
+        since: Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (tx, ctx, api) = (self.tx.clone(), self.ctx.clone(), Arc::clone(&self.api));
+        self.rt.spawn(async move {
+            let kept = |search: &str| {
+                let since = since.lock().unwrap_or_else(|e| e.into_inner());
+                since.contains(&search.to_lowercase())
+            };
+            let result = match provider {
+                Provider::YouTubeMusic => api.forget_searches(only.as_deref(), kept).await,
+                Provider::Spotify => crate::spotify::forget_searches(only.as_deref(), kept).await,
+                Provider::Local => Ok(()),
+            };
+            if let Err(error) = result {
+                warn!(
+                    provider = provider.name(),
+                    error = %format!("{error:#}"),
+                    "recent searches not removed"
+                );
+                Self::emit(&tx, &ctx, Event::RecentSearchesFailed { provider });
+            }
         });
     }
 

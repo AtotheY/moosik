@@ -33,6 +33,7 @@ pub mod releases;
 #[cfg(target_os = "macos")]
 pub(crate) mod scroll_gesture;
 pub mod search;
+pub(crate) mod search_box;
 pub mod settings;
 pub mod sidebar;
 pub(crate) mod song_drag;

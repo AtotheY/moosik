@@ -372,6 +372,50 @@ pub(crate) async fn current_device_playback() -> Result<Option<DevicePlayback>> 
     .await
 }
 
+pub(crate) async fn recent_searches() -> Result<Vec<Entry>> {
+    let items = with_transport(&transport().await?, |transport| async move {
+        transport.recent_searches().await
+    })
+    .await?;
+    Ok(items.into_iter().map(entry).collect())
+}
+
+pub(crate) async fn save_recent_search(uri: &str) -> Result<()> {
+    with_transport(&transport().await?, |transport| async move {
+        transport.save_recent_search(uri).await
+    })
+    .await
+}
+
+/// Remove searches from the account signed in now, whichever is by the end: `only` one, or all
+/// but the ones `kept` names.
+pub(crate) async fn forget_searches(only: Option<&str>, kept: impl Fn(&str) -> bool) -> Result<()> {
+    /// Each answer only carries the newest, so clearing takes several.
+    const ROUNDS: usize = 20;
+    let account = transport().await?;
+    let remove = async |uris: &[String]| {
+        with_transport(&account, |transport| async move {
+            transport.remove_recent_searches(uris).await
+        })
+        .await
+    };
+    if let Some(only) = only {
+        return remove(&[only.to_owned()]).await;
+    }
+    for _ in 0..ROUNDS {
+        let mut uris = with_transport(&account, |transport| async move {
+            transport.recent_search_uris().await
+        })
+        .await?;
+        uris.retain(|uri| !kept(uri));
+        if uris.is_empty() {
+            return Ok(());
+        }
+        remove(&uris).await?;
+    }
+    bail!("Spotify still lists recent searches")
+}
+
 pub async fn remove_playlist_item(playlist_id: &str, uid: &str) -> Result<()> {
     Ok(transport()
         .await?

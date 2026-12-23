@@ -187,6 +187,60 @@ fn require_uri(input: &str, kind: &str) -> Result<String> {
 }
 
 impl Transport {
+    /// What the listener last opened from search, in any Spotify app, newest first.
+    pub async fn recent_searches(&self) -> Result<Vec<CatalogItem>> {
+        let items = self.recent_search_items().await?;
+        Ok(items.iter().filter_map(catalog_item).collect())
+    }
+
+    /// The uris of all of it, with what Moosik has no page for.
+    pub async fn recent_search_uris(&self) -> Result<Vec<String>> {
+        let items = self.recent_search_items().await?;
+        Ok(items.iter().filter_map(recent_search_uri).collect())
+    }
+
+    async fn recent_search_items(&self) -> Result<Vec<Value>> {
+        let response = self
+            .query(
+                "recentSearches",
+                RECENT_SEARCHES,
+                json!({
+                    "limit": 50, "includeAuthors": false, "includeEpisodeContentRatingsV2": false,
+                }),
+            )
+            .await?;
+        parse_recent_searches(response)
+    }
+
+    pub async fn save_recent_search(&self, uri: &str) -> Result<()> {
+        self.edit_recent_searches(
+            "saveRecentSearches",
+            "saveToRecentSearches",
+            &[uri.to_owned()],
+        )
+        .await
+    }
+
+    pub async fn remove_recent_searches(&self, uris: &[String]) -> Result<()> {
+        self.edit_recent_searches("removeRecentSearches", "removeFromRecentSearches", uris)
+            .await
+    }
+
+    async fn edit_recent_searches(
+        &self,
+        operation: &'static str,
+        reply: &str,
+        uris: &[String],
+    ) -> Result<()> {
+        if uris.is_empty() || uris.iter().any(|uri| !uri.starts_with("spotify:")) {
+            return Err(Error::Invalid("recent search"));
+        }
+        let response = self
+            .query(operation, RECENT_SEARCHES, json!({"uris": uris}))
+            .await?;
+        recent_searches_edited(&response, reply)
+    }
+
     pub async fn search_catalog(&self, query: &str, kind: SearchKind) -> Result<Vec<CatalogItem>> {
         let query = query.trim();
         if query.is_empty() || query.len() > 1024 {
@@ -559,6 +613,34 @@ fn credits(value: &Value) -> Vec<ArtistCredit> {
             })
         })
         .collect()
+}
+
+const RECENT_SEARCHES: &str = "167ce429fb79589360d2f75a6f63eb71a08a68c8cf833f70ec291742e01cb4cc";
+
+fn parse_recent_searches(mut response: Value) -> Result<Vec<Value>> {
+    let recent = &mut response["data"]["recentSearches"];
+    if recent["__typename"].as_str() != Some("RecentSearchesResult") {
+        return Err(Error::Invalid("recent searches"));
+    }
+    Ok(match recent["recentSearchesItems"]["items"].take() {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    })
+}
+
+fn recent_search_uri(item: &Value) -> Option<String> {
+    ["/data/uri", "/_uri", "/uri"]
+        .iter()
+        .find_map(|at| item.pointer(at)?.as_str())
+        .filter(|uri| uri.starts_with("spotify:"))
+        .map(str::to_owned)
+}
+
+fn recent_searches_edited(response: &Value, reply: &str) -> Result<()> {
+    match response["data"][reply]["__typename"].as_str() {
+        Some("GenericError") | None => Err(Error::Invalid("recent searches")),
+        Some(_) => Ok(()),
+    }
 }
 
 fn unwrap_item(mut value: &Value) -> (&Value, Option<&str>) {
@@ -1075,6 +1157,45 @@ mod tests {
 
     fn wrapped_track() -> Value {
         json!({"itemV2": {"__typename": "TrackResponseWrapper", "_uri": format!("spotify:track:{ID}"), "data": track()}})
+    }
+
+    #[test]
+    fn recent_searches_keep_their_order_and_skip_what_moosik_cannot_open() {
+        let response = json!({"data": {"recentSearches": {
+            "__typename": "RecentSearchesResult",
+            "recentSearchesItems": {"items": [
+                {"__typename": "ArtistResponseWrapper", "data": {
+                    "__typename": "Artist", "uri": format!("spotify:artist:{ID}"),
+                    "profile": {"name": "Artist"},
+                }},
+                {"__typename": "PodcastResponseWrapper", "data": {
+                    "__typename": "Podcast", "uri": format!("spotify:show:{ID}"), "name": "Show",
+                }},
+                {"__typename": "TrackResponseWrapper", "_uri": format!("spotify:track:{ID}"),
+                    "data": track()},
+            ]},
+        }}});
+        let items = parse_recent_searches(response).unwrap();
+        let opens: Vec<_> = items.iter().filter_map(catalog_item).collect();
+        assert!(matches!(
+            opens[..],
+            [CatalogItem::Artist(_), CatalogItem::Track(_)]
+        ));
+        let uris: Vec<_> = items.iter().filter_map(recent_search_uri).collect();
+        assert_eq!(uris.len(), 3, "a podcast could not be cleared");
+        let empty = json!({"data": {"recentSearches": {"__typename": "RecentSearchesResult"}}});
+        assert!(parse_recent_searches(empty).unwrap().is_empty());
+        let failed = json!({"data": {"recentSearches": {"__typename": "GenericError"}}});
+        assert!(parse_recent_searches(failed).is_err());
+    }
+
+    #[test]
+    fn a_refused_recent_search_edit_is_an_error() {
+        let reply = |kind: &str| json!({"data": {"saveToRecentSearches": {"__typename": kind}}});
+        let edited = |response| recent_searches_edited(&response, "saveToRecentSearches");
+        assert!(edited(reply("SaveRecentSearchesSuccess")).is_ok());
+        assert!(edited(reply("GenericError")).is_err());
+        assert!(edited(json!({"data": {}})).is_err());
     }
 
     #[test]

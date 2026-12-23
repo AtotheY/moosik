@@ -976,6 +976,7 @@ fn youtube_playback(app: &mut App, ui: &mut egui::Ui) {
     let mut quality = app.settings.quality;
     let mut normalise = app.settings.normalise_volume;
     let mut scrobble = app.settings.scrobble;
+    let mut search_sync = app.settings.youtube_search_sync;
 
     widgets::setting_group(ui, &p, Some("Playback"), |ui, g| {
         g.wide_row(ui, "Audio quality", quality.detail(), |ui| {
@@ -1003,6 +1004,15 @@ fn youtube_playback(app: &mut App, ui: &mut egui::Ui) {
             "Adds what you play to your YouTube history.",
             &mut scrobble,
         );
+        toggle_row(
+            g,
+            ui,
+            &p,
+            "setting-youtube-search-sync",
+            "Sync recent searches",
+            "Shares the words you search for with your YouTube Music account.",
+            &mut search_sync,
+        );
     });
 
     let ctx = ui.ctx().clone();
@@ -1010,6 +1020,7 @@ fn youtube_playback(app: &mut App, ui: &mut egui::Ui) {
         s.quality = quality;
         s.normalise_volume = normalise;
         s.scrobble = scrobble;
+        s.youtube_search_sync = search_sync;
     });
 }
 
@@ -1374,6 +1385,21 @@ fn spotify(app: &mut App, ui: &mut egui::Ui) {
     if disconnect {
         app.backend.sign_out_spotify();
     }
+
+    let mut search_sync = app.settings.spotify_search_sync;
+    widgets::setting_group(ui, &p, Some("Search"), |ui, g| {
+        toggle_row(
+            g,
+            ui,
+            &p,
+            "setting-spotify-search-sync",
+            "Sync recent searches",
+            "Shares the music you open from search with your Spotify account.",
+            &mut search_sync,
+        );
+    });
+    let ctx = ui.ctx().clone();
+    app.update_settings(&ctx, |s| s.spotify_search_sync = search_sync);
 
     widgets::setting_group(ui, &p, Some("Playback"), |ui, g| {
         g.row(

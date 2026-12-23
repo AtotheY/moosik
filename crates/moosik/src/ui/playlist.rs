@@ -856,7 +856,7 @@ fn duplicate_modal(app: &mut App, ui: &mut egui::Ui) {
 /// A small confirm card over a dimmed window: a title, a sentence, Cancel and one action.
 /// `Some(true)` on the action, `Some(false)` on Cancel, Escape or a click outside, `None` while
 /// it is still open.
-fn confirm_modal(
+pub(super) fn confirm_modal(
     app: &App,
     ui: &mut egui::Ui,
     id: &str,

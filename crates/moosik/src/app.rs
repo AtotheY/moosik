@@ -5,6 +5,7 @@
 //! currently is, what has been fetched for it, and how playback advances.
 
 mod captions;
+mod recent_searches;
 mod spotify_device;
 mod together;
 pub(crate) use spotify_device::{DeviceAction, SpotifyDevice};
@@ -1547,6 +1548,10 @@ pub struct App {
     pub(crate) suggestion_cursor: Option<usize>,
     /// What was searched before, offered by the search box while it is focused and empty.
     pub(crate) search_history: crate::search_history::SearchHistory,
+    recent_sync: recent_searches::Sync,
+    pub(crate) library_matches: recent_searches::Matches,
+    /// Clearing the recent searches is waiting for a yes.
+    pub(crate) clear_recents_asked: bool,
     /// Escape closed the recent-searches list. Without this it would reopen on the next frame,
     /// the box still being focused and empty; typing or refocusing clears it.
     pub(crate) recent_dismissed: bool,
@@ -2291,6 +2296,9 @@ impl App {
             suggestions_for: None,
             suggestion_cursor: None,
             search_history: crate::search_history::load(),
+            recent_sync: Default::default(),
+            library_matches: Default::default(),
+            clear_recents_asked: false,
             recent_dismissed: false,
             pending_search: search.is_some(),
             search_provider: None,
@@ -2690,7 +2698,7 @@ impl App {
         if ctx.input(|i| {
             i.modifiers.command && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::L))
         }) {
-            ctx.memory_mut(|m| m.request_focus(crate::ui::topbar::search_id()));
+            ctx.memory_mut(|m| m.request_focus(crate::ui::search_box::search_id()));
         }
         // The cheatsheet. `?` arrives as `Questionmark` on layouts that produce it and as
         // Shift+/ elsewhere, so both are accepted; F1 for keyboards without a `?`.
@@ -3140,7 +3148,7 @@ impl App {
                     }
                 }
                 Command::Search => {
-                    ctx.memory_mut(|m| m.request_focus(crate::ui::topbar::search_id()));
+                    ctx.memory_mut(|m| m.request_focus(crate::ui::search_box::search_id()));
                 }
                 Command::Queue => self.upnext_open = !self.upnext_open,
                 Command::Lyrics => self.toggle_lyrics(),
@@ -5949,14 +5957,6 @@ impl App {
         self.pending_search = true;
     }
 
-    /// Write the recent searches out. A failure only costs the list on the next launch, so it is
-    /// logged and never stops a search.
-    pub(crate) fn save_search_history(&self) {
-        if let Err(e) = crate::search_history::save(&self.search_history) {
-            tracing::warn!(error = %format!("{e:#}"), "could not save the search history");
-        }
-    }
-
     /// Drop the autocomplete list and its cursor state.
     pub(crate) fn clear_suggestions(&mut self) {
         self.suggestions.clear();
@@ -5976,8 +5976,7 @@ impl App {
         }
         self.update_search_providers();
         // Before the repeat check below: searching the same thing again still moves it up.
-        self.search_history.record(&query);
-        self.save_search_history();
+        self.note_searched(&query);
         if query == "spotify:collection:tracks" {
             self.navigate(Route::LikedMusic);
             return;
@@ -6067,7 +6066,7 @@ impl App {
             self.suggestion_cursor = None;
             return None;
         }
-        if !ctx.memory(|m| m.has_focus(crate::ui::topbar::search_id())) {
+        if !ctx.memory(|m| m.has_focus(crate::ui::search_box::search_id())) {
             return None;
         }
         if self.suggestions_for.as_deref() == Some(self.query.as_str()) {
@@ -6390,6 +6389,13 @@ impl App {
                     self.note_spotify_device(playback.map(|playback| *playback), account);
                 }
                 Event::SpotifyDeviceFailed { account } => self.spotify_device_failed(account),
+                Event::RecentSearches {
+                    provider,
+                    asked,
+                    epoch,
+                    searches,
+                } => self.recent_searches_loaded(provider, asked, epoch, searches),
+                Event::RecentSearchesFailed { provider } => self.recent_searches_failed(provider),
                 Event::DownloadDone {
                     video_id,
                     path,
@@ -11210,6 +11216,7 @@ impl eframe::App for App {
         // The playlist management modals, over everything and on every route.
         ui::song_drag::finish(ui.ctx(), &self.palette);
         ui::playlist::modals(self, ui);
+        ui::search_box::clear_modal(self, ui);
         ui::sidebar::new_playlist_popup(self, &ctx);
         ui::organizer::dialog(self, &ctx);
         ui::help::modal(self, ui);
@@ -11241,6 +11248,7 @@ impl eframe::App for App {
         // a pending autocomplete debounce, or a progress bar that needs to advance. Search itself
         // is submit-driven and fires here once, on demand.
         let suggest_due = self.poll_suggestions(&ctx);
+        self.poll_recent_searches(&ctx);
         self.poll_search();
         // The playing song's own wake-ups are asked for in `transport_step`, hidden or not.
         if let Some(due) = suggest_due {

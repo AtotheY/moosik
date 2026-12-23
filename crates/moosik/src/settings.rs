@@ -387,6 +387,9 @@ pub struct Settings {
     /// Report plays to the signed-in account's watch history. Anonymous listening never
     /// reports — there is no account to count on — so this only matters while signed in.
     pub scrobble: bool,
+    /// Whether recent searches are shared with each account.
+    pub youtube_search_sync: bool,
+    pub spotify_search_sync: bool,
     /// The brand account to browse as, when the signed-in Google account has more than one.
     /// `None` is the personal channel.
     pub account_page_id: Option<String>,
@@ -455,6 +458,8 @@ impl Default for Settings {
             normalise_volume: false,
             double_click_to_play: true,
             scrobble: true,
+            youtube_search_sync: true,
+            spotify_search_sync: true,
             account_page_id: None,
             playlist_order: Vec::new(),
             playlist_layout: Default::default(),
