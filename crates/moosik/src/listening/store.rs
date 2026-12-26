@@ -273,6 +273,14 @@ pub(super) fn worker(
                 refresh_weeks(&db, false)
             }
             Command::RefreshWeeks => refresh_weeks(&db, true),
+            Command::Genres(id) => {
+                let labels = track_genres(&db, &id).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read track genres");
+                    None
+                });
+                let _ = replies.send(Reply::Genres(id, labels));
+                Ok(())
+            }
             Command::Report(query) => report::build(&db, &query).map(|report| {
                 let _ = replies.send(Reply::Report(Box::new(report)));
             }),
@@ -290,6 +298,18 @@ pub(super) fn worker(
         }
     }
     Ok(())
+}
+
+fn track_genres(db: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT CASE WHEN t.genres_override != 0 THEN t.genres
+         ELSE coalesce(nullif(t.genres,''), nullif(t.tags,'') || ',' || coalesce(a.genres,''), nullif(a.genres,'')) END
+         FROM (SELECT ?1 AS id) s
+         LEFT JOIN track_tags t ON t.track_id=s.id
+         LEFT JOIN auto_genres a ON a.track_id=s.id",
+        [id],
+        |r| r.get(0),
+    )?)
 }
 
 fn save_tags(db: &Connection, id: &str, tags: &str, rating: i32) -> Result<()> {
@@ -552,6 +572,29 @@ mod tests {
                 .unwrap(),
             3
         );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn equalizer_uses_track_labels_and_respects_cleared_genres() {
+        let dir = temp();
+        let db = open(&dir.join("db.sqlite3")).unwrap();
+        assert!(track_genres(&db, "t").unwrap().is_none());
+        db.execute("INSERT INTO auto_genres VALUES ('t','Rock','file',1)", [])
+            .unwrap();
+        assert_eq!(track_genres(&db, "t").unwrap().as_deref(), Some("Rock"));
+        save_tags(&db, "t", "Jazz", 0).unwrap();
+        assert_eq!(
+            track_genres(&db, "t").unwrap().as_deref(),
+            Some("Jazz,Rock")
+        );
+        db.execute(
+            "UPDATE track_tags SET genres_override=1 WHERE track_id='t'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(track_genres(&db, "t").unwrap().as_deref(), Some(""));
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

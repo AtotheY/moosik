@@ -179,6 +179,7 @@ enum Command {
     RefreshWeeks,
     Records(Vec<Record>),
     Report(Query),
+    Genres(String),
     Tags(String, String, i32),
     Export(Export, PathBuf, Query),
     Shutdown,
@@ -193,6 +194,7 @@ enum Reply {
         current: u32,
     },
     Report(Box<Report>),
+    Genres(String, Option<String>),
     Error(String),
     Saved(String),
 }
@@ -283,6 +285,7 @@ pub struct Ledger {
     pub notice: Option<String>,
     pub loading: bool,
     requested: Option<Query>,
+    genres: Option<(String, Option<String>)>,
     requested_at: Instant,
 }
 impl Default for Ledger {
@@ -323,6 +326,7 @@ impl Ledger {
             notice: None,
             loading: false,
             requested: None,
+            genres: None,
             requested_at: Instant::now() - Duration::from_secs(60),
         }
     }
@@ -556,6 +560,13 @@ impl Ledger {
                     self.report = Some(std::sync::Arc::from(report));
                     self.loading = false;
                 }
+                Reply::Genres(id, labels) => {
+                    if let Some((current, genres)) = &mut self.genres
+                        && *current == id
+                    {
+                        *genres = labels;
+                    }
+                }
                 Reply::Error(e) => {
                     self.error = Some(e);
                     self.loading = false;
@@ -582,7 +593,26 @@ impl Ledger {
             self.error = Some("Listening database is offline. Restart Moosik.".into());
         }
     }
+    pub(crate) fn track_genres(&mut self, id: &str) -> Option<&str> {
+        if self
+            .genres
+            .as_ref()
+            .is_none_or(|(current, _)| current != id)
+        {
+            let pending = self.tx.send(Command::Genres(id.to_owned())).is_ok();
+            self.genres = Some((id.to_owned(), pending.then(String::new)));
+        }
+        self.genres.as_ref()?.1.as_deref()
+    }
+
     pub fn tags(&mut self, id: String, tags: String, rating: i32) {
+        if self
+            .genres
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id)
+        {
+            self.genres = None;
+        }
         let _ = self.tx.send(Command::Tags(id, tags, rating));
         self.requested = None;
     }

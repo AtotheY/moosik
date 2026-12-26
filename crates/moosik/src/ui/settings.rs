@@ -21,6 +21,9 @@ use crate::settings::{HomeSource, MouseAction, Quality, Settings, Theme};
 use crate::theme;
 use crate::widgets;
 
+mod equalizer;
+pub(crate) use equalizer::{EqualizerEditor, sync_equalizer};
+
 /// The tabs of the Settings page, in the order they are shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -603,6 +606,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn playback(app: &mut App, ui: &mut egui::Ui) {
+    equalizer::show(app, ui);
     let p = app.palette;
     let mut keep_order = app.settings.queue_click_keeps_order;
     let mut youtube_autoplay = app.settings.autoplay;

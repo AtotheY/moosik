@@ -3883,11 +3883,11 @@ impl Backend {
         start_at: Option<f64>,
         upcoming_spotify: Vec<String>,
     ) -> u64 {
-        let mpv = match handle {
+        let (mpv, filters) = match handle {
             crate::player::PlaybackHandle::Spotify(handle) => {
                 return self.play_spotify(track, handle, volume, start_at, upcoming_spotify);
             }
-            crate::player::PlaybackHandle::Mpv(mpv) => mpv,
+            crate::player::PlaybackHandle::Mpv(mpv, filters) => (mpv, filters),
         };
         let downloads = Arc::clone(&self.downloads);
         let audio_prefetch = self
@@ -3934,7 +3934,7 @@ impl Backend {
                 return;
             }
             if let Some(path) = downloaded {
-                let event = match player::load(
+                let event = match filters.load(
                     &mpv,
                     &path.to_string_lossy(),
                     volume,
@@ -3959,7 +3959,7 @@ impl Backend {
             // filesystem path exactly as it takes a URL, and there is nothing to scrobble
             // (YouTube's watch-history endpoint has no idea what this path is).
             if let Some(path) = track.local_path.clone() {
-                let event = match player::load(
+                let event = match filters.load(
                     &mpv,
                     &path.to_string_lossy(),
                     volume,
@@ -4019,7 +4019,7 @@ impl Backend {
                         return;
                     }
                     let url = playable_url(proxy.as_deref(), &id, &stream);
-                    match player::load(
+                    match filters.load(
                         &mpv,
                         url.as_str(),
                         volume,

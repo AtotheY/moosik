@@ -16,6 +16,8 @@ use libmpv2::Mpv;
 
 use crate::model::Track;
 
+mod equalizer;
+
 const MPV_REUSE_GRACE: Duration = Duration::from_secs(5);
 
 /// A snapshot of what mpv is doing, read once per frame.
@@ -30,8 +32,33 @@ pub struct PlayerState {
 
 #[derive(Clone)]
 pub enum PlaybackHandle {
-    Mpv(Arc<Mpv>),
+    Mpv(Arc<Mpv>, PlaybackFilters),
     Spotify(crate::spotify_drm::Handle),
+}
+
+#[derive(Clone, Default)]
+pub struct PlaybackFilters(Arc<std::sync::Mutex<equalizer::Processing>>);
+
+impl PlaybackFilters {
+    pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, equalizer::Processing> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn load(
+        &self,
+        mpv: &Mpv,
+        url: &str,
+        volume: f64,
+        loudness_db: Option<f32>,
+        normalise: bool,
+        start_at: Option<f64>,
+    ) -> Result<()> {
+        self.state()
+            .set_normalization(mpv, gain_db(normalise, loudness_db));
+        load(mpv, url, volume, loudness_db, normalise, start_at)
+    }
 }
 
 pub struct Player {
@@ -41,6 +68,7 @@ pub struct Player {
     mpv: Option<Arc<Mpv>>,
     mpv_idle_since: Option<Instant>,
     active: Option<PlaybackHandle>,
+    pub(crate) equalizer: PlaybackFilters,
     reported_error: Option<String>,
     volume: f64,
     youtube_cache_enabled: bool,
@@ -75,6 +103,7 @@ impl Player {
             mpv: None,
             mpv_idle_since: None,
             active: None,
+            equalizer: Default::default(),
             reported_error: None,
             volume: 70.0,
             youtube_cache_enabled: true,
@@ -173,6 +202,7 @@ impl Player {
         if self.mpv.is_none() {
             match Self::init() {
                 Ok(mpv) => {
+                    self.equalizer.state().start(&mpv);
                     self.mpv = Some(Arc::new(mpv));
                     self.init_error = None;
                     self.apply_youtube_cache();
@@ -232,18 +262,40 @@ impl Player {
         self.reported_error = None;
         let handle = if spotify {
             self.init_error = None;
-            if self.mpv.is_some() {
+            if let Some(mpv) = &self.mpv {
+                self.equalizer.state().detach(mpv);
                 self.mpv_idle_since.get_or_insert_with(Instant::now);
             }
             PlaybackHandle::Spotify(crate::spotify_drm::Handle::new(ctx))
         } else {
             self.mpv_idle_since = None;
             crate::spotify_drm::retire_idle_renderer();
-            PlaybackHandle::Mpv(self.handle()?)
+            if let Some(mpv) = &self.mpv {
+                self.equalizer.state().start(mpv);
+            }
+            PlaybackHandle::Mpv(self.handle()?, self.equalizer.clone())
         };
         self.volume = volume.clamp(0.0, 100.0);
         self.active = Some(handle.clone());
         Some(handle)
+    }
+
+    pub(crate) fn sync_equalizer(
+        &mut self,
+        sound: crate::equalizer::Sound,
+        preview: Option<crate::equalizer::Sound>,
+        playing: bool,
+        meter: bool,
+        genres: Option<&str>,
+    ) -> bool {
+        let mut eq = self.equalizer.state();
+        if let Some(PlaybackHandle::Mpv(mpv, _)) = &self.active {
+            eq.sync(mpv, sound, preview, playing, meter, genres);
+            meter && !eq.spectrum_failed && !eq.failed
+        } else {
+            eq.saved = sound;
+            false
+        }
     }
 
     pub(crate) fn take_idle_mpv(&mut self, ctx: &egui::Context) -> Option<Arc<Mpv>> {

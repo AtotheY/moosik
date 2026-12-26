@@ -1963,6 +1963,7 @@ pub struct App {
     pub(crate) help_open: bool,
     /// The open tab of the Settings page. Kept for the session, not saved.
     pub(crate) settings_tab: ui::settings::SettingsTab,
+    pub(crate) eq_editor: ui::settings::EqualizerEditor,
     pub(crate) settings_provider: crate::model::Provider,
     #[cfg(target_os = "macos")]
     pub(crate) media_fallback: crate::media_fallback::State,
@@ -2243,6 +2244,7 @@ impl App {
         let media = crate::media::Media::new(cc.egui_ctx.clone(), hwnd);
         // libmpv is initialised on the first play, not here — see `Player`.
         let mut player = Player::new();
+        player.equalizer.state().saved = settings.equalizer.sound;
         player.set_youtube_cache(
             settings.youtube_cache_enabled,
             settings.youtube_cache_limit_mb,
@@ -2506,6 +2508,7 @@ impl App {
             page_info: None,
             help_open: false,
             settings_tab: ui::settings::SettingsTab::default(),
+            eq_editor: Default::default(),
             settings_provider: crate::model::Provider::default(),
             #[cfg(target_os = "macos")]
             media_fallback: crate::media_fallback::State::default(),
@@ -4133,7 +4136,7 @@ impl App {
             self.video_open = false;
         }
         self.stall.on_load(&track.video_id, start_at);
-        if let PlaybackHandle::Mpv(mpv) = &handle
+        if let PlaybackHandle::Mpv(mpv, _) = &handle
             && !track.is_spotify()
             && (room_video || plays_as_video(self.video_open, track.wide))
             && self.ensure_video_surface()
@@ -10762,6 +10765,7 @@ impl eframe::App for App {
             }
         }
         self.transport_step(ctx);
+        ui::settings::sync_equalizer(self, ctx, self.hidden);
         #[cfg(target_os = "macos")]
         while let Some(event) = crate::update::macos::poll() {
             use crate::update::macos::Event;

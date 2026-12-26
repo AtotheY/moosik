@@ -5405,7 +5405,7 @@ fn dropdown_options(
 
 /// One row inside an [`icon_dropdown`]: a label and a tick on the choice in force — no swatch,
 /// unlike [`dropdown_row`], since there is nothing here for a colour to mean.
-fn text_dropdown_row(
+pub(crate) fn text_dropdown_row(
     ui: &mut Ui,
     palette: &Palette,
     label: &str,
