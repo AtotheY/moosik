@@ -1,0 +1,21 @@
+:root {
+  color-scheme: dark;
+
+  --base:           #201c28;
+  --gutter:         #08070e;
+  --glow:           #d23625;
+  --switch-on:      #34c759;
+  --popup:          #241e2b;
+  --surface:        #302938;
+  --surface-hover:  #403648;
+  --surface-active: #51445b;
+  --outline:        #463945;
+  --text:           #faf7ff;
+  --subtext:        #c9c0cf;
+  --muted:          #b1a6b9;
+  --accent:         #e5deff;
+  --accent-hover:   #f2edff;
+  --on-accent:      #211932;
+  --danger:         #ff93a3;
+  --warning:        #ffca91;
+}

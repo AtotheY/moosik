@@ -381,6 +381,7 @@ pub struct Settings {
     pub home_strict_order: bool,
     /// Apply YouTube's own loudness measurement so tracks do not jump in level.
     pub normalise_volume: bool,
+    pub(crate) equalizer: crate::equalizer::Equalizer,
     /// Spotify-style playback: a single click on a song selects it and only a double click
     /// plays it. On by default; off restores single-click-to-play everywhere.
     pub double_click_to_play: bool,
@@ -456,6 +457,7 @@ impl Default for Settings {
             home_primary_provider: None,
             home_strict_order: false,
             normalise_volume: false,
+            equalizer: Default::default(),
             double_click_to_play: true,
             scrobble: true,
             youtube_search_sync: true,

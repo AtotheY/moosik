@@ -19,6 +19,8 @@ pub(super) struct Ramp {
     pub(super) base: u32,
     /// The gutter behind the cards. Derived by darkening (dark) or lightening (light) `base`.
     pub(super) crust: Option<u32>,
+    pub(super) glow: Option<u32>,
+    pub(super) switch_on: Option<u32>,
     /// Menu and popup bodies. Derived as the step between `crust` and `base`.
     pub(super) mantle: Option<u32>,
     /// A raised surface inside a card: chips, inputs, row hovers at rest. Derived by stepping
@@ -47,6 +49,8 @@ pub(super) struct Ramp {
 pub(super) const RAMP: Ramp = Ramp {
     base: 0,
     crust: None,
+    glow: None,
+    switch_on: None,
     mantle: None,
     surface: None,
     surface_hi: None,
@@ -99,6 +103,8 @@ impl Ramp {
         Palette {
             dark,
             window: crust,
+            glow: self.glow.map(rgb),
+            switch_on: self.switch_on.map(rgb),
             panel: base,
             surface,
             surface_hover: self

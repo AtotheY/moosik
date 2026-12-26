@@ -179,7 +179,7 @@ pub(crate) fn drop_outline(ui: &Ui, palette: &theme::Palette, rect: Rect, hovere
     egui::epaint::tessellator::path::rounded_rectangle(
         &mut path,
         rect.shrink(2.0),
-        egui::CornerRadius::same(theme::RADIUS).into(),
+        palette.highlight_radius().into(),
     );
     path.push(path[0]);
     let (color, radius) = if hovered {

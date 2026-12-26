@@ -210,12 +210,13 @@ pub const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../themes/Tokyo Night Storm.css"),
     ),
     ("Spotify", include_str!("../../themes/Spotify.css")),
+    ("Afterglow", include_str!("../../themes/Afterglow.css")),
 ];
 
 /// Built-in themes added after the first release that shipped themes. A folder made before the
 /// app kept its [`OFFERED`] record was given every other built-in, so these are the ones it still
 /// needs offering.
-const ADDED_LATER: &[&str] = &["Spotify"];
+const ADDED_LATER: &[&str] = &["Spotify", "Afterglow"];
 
 /// The file in the themes folder that names every built-in theme already written there once. A
 /// newer release writes only the built-ins missing from it, so a new theme reaches an existing
@@ -331,6 +332,8 @@ pub fn parse(name: &str, src: &str) -> Result<CustomTheme, String> {
             "danger" => &mut red,
             "warning" => &mut yellow,
             "gutter" => &mut ramp.crust,
+            "glow" => &mut ramp.glow,
+            "switch-on" => &mut ramp.switch_on,
             "popup" => &mut ramp.mantle,
             "surface" => &mut ramp.surface,
             "surface-hover" => &mut ramp.surface_hi,
@@ -823,6 +826,11 @@ mod tests {
         assert_eq!(loaded.themes.len(), BUILTIN.len());
         assert!(loaded.get("Catppuccin Frappé").is_some_and(|t| t.dark));
         assert!(loaded.get("Nord Snow Storm").is_some_and(|t| !t.dark));
+        let afterglow = loaded.get("Afterglow").unwrap();
+        assert!(afterglow.dark);
+        assert_eq!(afterglow.palette().glow, Some(hex(0xd23625)));
+        assert_eq!(afterglow.palette().switch_on, Some(hex(0x34c759)));
+        assert!(fallback(true).palette().glow.is_none());
     }
 
     /// A folder made before the record gets the themes added since, once; a deleted one stays
@@ -835,12 +843,16 @@ mod tests {
         std::fs::write(dir.join("Classic Dark.css"), BUILTIN[4].1).unwrap();
         seed_into(&dir).unwrap();
         assert!(dir.join("Spotify.css").exists(), "the new theme arrives");
+        let glow = dir.join("Afterglow.css");
+        assert!(glow.exists());
         assert!(
             !dir.join("Nord Polar Night.css").exists(),
             "an old one deleted stays deleted"
         );
         std::fs::remove_file(dir.join("Spotify.css")).unwrap();
+        std::fs::remove_file(&glow).unwrap();
         seed_into(&dir).unwrap();
+        assert!(!glow.exists());
         assert!(
             !dir.join("Spotify.css").exists(),
             "and so does the new one, once deleted"

@@ -574,7 +574,7 @@ pub(crate) fn drop_target(
         pointer + vec2(14.0, 18.0),
         vec2(galley.size().x + 64.0, 46.0),
     );
-    layer.rect_filled(rect, theme::RADIUS, palette.surface_active);
+    layer.rect_filled(rect, palette.highlight_radius(), palette.surface_active);
     let cover = Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(32.0, 32.0));
     if let Some(art) = &drag.art {
         layer.image(

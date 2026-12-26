@@ -40,6 +40,7 @@ mod credential_store;
 pub mod discord;
 pub mod downloads;
 pub mod emoji;
+mod equalizer;
 pub mod flatpak;
 pub mod home_feed;
 pub mod icons;

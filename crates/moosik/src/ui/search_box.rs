@@ -433,10 +433,12 @@ fn closed(
     ui.painter().rect(
         pill,
         CornerRadius::same((HEIGHT / 2.0) as u8),
-        p.glass(widgets::mix(p.surface, p.surface_hover, lit)),
+        p.control_fill(lit),
         egui::Stroke::new(
             1.0,
-            if focused {
+            if p.glow.is_some() {
+                p.accent.gamma_multiply(if focused { 0.65 } else { 0.06 })
+            } else if focused {
                 p.outline
             } else {
                 p.glass(p.surface)
@@ -444,6 +446,7 @@ fn closed(
         ),
         egui::StrokeKind::Inside,
     );
+    crate::chrome::glass::rim(ui.painter(), p, pill, HEIGHT * 0.5, 1.0);
     let response = field(ui, p, pill, state, out);
     // With no panel open Enter is the field's own: search exactly what was typed.
     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -604,7 +607,7 @@ fn draw_row(
     if t > 0.001 {
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(theme::RADIUS),
+            p.highlight_radius(),
             widgets::mix(p.surface, p.surface_hover, t),
         );
     }

@@ -23,6 +23,8 @@ use egui::{
 use crate::icons::Icon;
 use crate::theme::{self, Palette};
 
+pub(crate) mod glass;
+
 /// Paint the window background: a rounded, outlined rect, or a plain fill when the window is
 /// maximised or decorated (rounded corners on a maximised window look like a mistake).
 pub fn paint_background(ui: &Ui, palette: &Palette, rounded: bool) {

@@ -1079,7 +1079,7 @@ fn clipped(ui: &egui::Ui, text: &str, rect: Rect, font: egui::FontId, color: egu
 fn row_hover(ui: &egui::Ui, p: &theme::Palette, rect: Rect, response: &egui::Response) {
     if response.hovered() || response.has_focus() {
         ui.painter()
-            .rect_filled(rect, theme::RADIUS, p.glass(p.surface_hover));
+            .rect_filled(rect, p.highlight_radius(), p.glass(p.surface_hover));
     }
 }
 fn select_song(app: &mut App, row: &listening::Row) {

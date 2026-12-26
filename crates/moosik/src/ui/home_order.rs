@@ -367,7 +367,7 @@ pub(crate) fn window(app: &mut App, ui: &mut egui::Ui) {
                             if can_drag && (response.hovered() || dragging_this) {
                                 list.painter().rect_filled(
                                     rect,
-                                    egui::CornerRadius::same(theme::RADIUS),
+                                    p.highlight_radius(),
                                     if dragging_this {
                                         p.surface_active
                                     } else {

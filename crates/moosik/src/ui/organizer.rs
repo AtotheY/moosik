@@ -422,7 +422,7 @@ fn drop_inside(
     };
     ui.painter().rect_stroke(
         response.rect.shrink(1.0),
-        theme::RADIUS,
+        p.highlight_radius(),
         (2.0, p.accent),
         egui::StrokeKind::Inside,
     );
