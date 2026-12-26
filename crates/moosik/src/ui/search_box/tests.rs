@@ -272,6 +272,25 @@ fn the_text_stays_where_it_is_when_the_panel_opens() {
 }
 
 #[test]
+fn glass_search_keeps_the_input_above_the_menu() {
+    let mut h = Harness::new(&["a", "b"]);
+    h.palette = theme::custom::parse("Afterglow", include_str!("../../../themes/Afterglow.css"))
+        .unwrap()
+        .palette();
+    h.screen = vec2(400.0, 300.0);
+    h.pass(vec![]);
+    let input = h.ctx.read_response(search_id()).unwrap().rect;
+    h.focus();
+    assert_eq!(h.ctx.read_response(search_id()).unwrap().rect, input);
+    let panel = h.last.panel.unwrap();
+    assert!(panel.top() > input.bottom());
+    assert!(panel.bottom() <= h.screen.y && panel.right() <= h.screen.x);
+    h.click(h.last.rows[0].center());
+    assert_eq!(h.submitted, ["a"]);
+    assert_eq!(h.shown(), 0);
+}
+
+#[test]
 fn the_panel_stays_inside_a_narrow_window() {
     let mut h = Harness::new(&["a", "b"]);
     h.screen = vec2(400.0, 300.0);

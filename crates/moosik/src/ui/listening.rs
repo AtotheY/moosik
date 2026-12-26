@@ -1,4 +1,5 @@
 //! A private listening observatory: raw history, iTunes-style song columns and custom recaps.
+use crate::widgets::MenuPopup;
 use crate::{
     app::App,
     icons::Icon,
@@ -156,7 +157,7 @@ pub fn collection_page(app: &mut App, ui: &mut egui::Ui) {
                 egui::Popup::menu(&guide)
                     .frame(widgets::menu_frame(ui, &p))
                     .width(300.)
-                    .show(|ui| {
+                    .show_menu(&p, |ui| {
                         ui.set_width(280.);
                         ui.label(
                             RichText::new("Your listening milestones")
@@ -213,7 +214,13 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                 .find(|(v, _)| *v == app.listening_view.period)
                 .unwrap()
                 .1;
-            if let Some(i) = dropdown(ui, &p, "stats-period", period, &PERIODS.map(|(_, s)| s)) {
+            if let Some(i) = widgets::text_dropdown(
+                ui,
+                &p,
+                egui::Id::new("stats-period"),
+                period,
+                &PERIODS.map(|(_, s)| s),
+            ) {
                 app.listening_view.period = PERIODS[i].0;
                 refresh = true;
             }
@@ -444,54 +451,18 @@ fn source_filter(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette, refresh: 
         .position(|(id, _)| id == &app.listening_view.source)
         .unwrap_or(0);
     let labels: Vec<_> = options.iter().map(|(_, label)| label.as_str()).collect();
-    if let Some(index) = dropdown(ui, p, "stats-source", &options[selected].1, &labels) {
+    if let Some(index) = widgets::text_dropdown(
+        ui,
+        p,
+        egui::Id::new("stats-source"),
+        &options[selected].1,
+        &labels,
+    ) {
         app.listening_view.source = options[index].0.clone();
         *refresh = true;
     }
 }
 
-fn dropdown(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    id: &str,
-    current: &str,
-    options: &[&str],
-) -> Option<usize> {
-    let response = widgets::outline_button(ui, p, &format!("{current}  ⌄"));
-    let width = options
-        .iter()
-        .map(|label| widgets::text_width(ui, label, &theme::medium(13.0)) + 48.0)
-        .fold(190.0, f32::max)
-        .min((ui.ctx().content_rect().width() - theme::PAGE_INSET_X * 2.0).max(0.0));
-    let mut choice = None;
-    egui::Popup::from_response(&response)
-        .id(egui::Id::new(id))
-        .kind(egui::PopupKind::Menu)
-        .frame(widgets::menu_frame(ui, p))
-        .width(width)
-        .gap(4.0)
-        .open_memory(if response.clicked() {
-            Some(egui::SetOpenCommand::Toggle)
-        } else {
-            None
-        })
-        .show(|ui| {
-            for (i, label) in options.iter().enumerate() {
-                if widgets::menu_item_plain(
-                    ui,
-                    p,
-                    label,
-                    if *label == current { Some("✓") } else { None },
-                )
-                .clicked()
-                {
-                    choice = Some(i);
-                    ui.close();
-                }
-            }
-        });
-    choice
-}
 fn utility_menu(app: &mut App, ui: &mut egui::Ui, response: &egui::Response, refresh: &mut bool) {
     let p = app.palette;
     let mut export = None;
@@ -506,7 +477,7 @@ fn utility_menu(app: &mut App, ui: &mut egui::Ui, response: &egui::Response, ref
         } else {
             None
         })
-        .show(|ui| {
+        .show_menu(&p, |ui| {
             if widgets::menu_item(ui, &p, Icon::RefreshCw, "Refresh", None).clicked() {
                 *refresh = true;
                 ui.close();

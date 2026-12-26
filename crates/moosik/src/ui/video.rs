@@ -7,6 +7,7 @@
 use crate::app::App;
 use crate::player::Player;
 use crate::theme;
+use crate::widgets::MenuPopup;
 
 /// The longest side of the frame buffer, in physical pixels. The 720p selector already meets
 /// it; this bounds anything unusual that slips through.
@@ -123,7 +124,7 @@ fn controls(
         } else {
             None
         })
-        .show(|ui| {
+        .show_menu(&menu_palette, |ui| {
             let off = app.captions.selected.is_none();
             if widgets::menu_item_plain(ui, &menu_palette, "Off", off.then_some("✓")).clicked() {
                 selection = Some(None);

@@ -17,23 +17,20 @@ fn glow_colour(fallback: Color32, artwork: Option<[u8; 3]>) -> Color32 {
 
 const GLOW_PEAK: f32 = 0.47;
 
-fn glow_mesh(rect: Rect, colour: Color32, opacity: f32, rounded: bool) -> egui::Mesh {
+fn glow_mesh(rect: Rect, light: Backlight, radius: f32) -> egui::Mesh {
     const COLS: u32 = 32;
     const ROWS: u32 = 24;
     let mut mesh = egui::Mesh::default();
     if !rect.is_positive() {
         return mesh;
     }
-    let arc = if rounded { 8 } else { 0 };
+    let arc = if radius > 0.0 { 8 } else { 0 };
     let rows = ROWS + 2 * arc;
     mesh.reserve_vertices(((COLS + 1) * (rows + 1)) as usize);
     mesh.reserve_triangles((COLS * rows * 2) as usize);
-    let light = Color32::from_rgb_additive(colour.r(), colour.g(), colour.b());
-    let radius = if rounded {
-        f32::from(theme::WINDOW_RADIUS).min(rect.width().min(rect.height()) * 0.5)
-    } else {
-        0.0
-    };
+    let colour = light.colour;
+    let tint = Color32::from_rgb_additive(colour.r(), colour.g(), colour.b());
+    let radius = radius.min(rect.width().min(rect.height()) * 0.5);
     for row in 0..=rows {
         let py = if row < arc {
             rect.top() + radius * row as f32 / arc as f32
@@ -45,19 +42,14 @@ fn glow_mesh(rect: Rect, colour: Color32, opacity: f32, rounded: bool) -> egui::
                 (row - arc) as f32 / ROWS as f32,
             )
         };
-        let y = (py - rect.top()) / rect.height();
         let inset = crate::widgets::corner_inset(radius, (py - rect.top()).min(rect.bottom() - py));
         for col in 0..=COLS {
             let px = egui::lerp(
                 rect.left() + inset..=rect.right() - inset,
                 col as f32 / COLS as f32,
             );
-            let x = (px - rect.left()) / rect.width();
-            let intensity = field(x, y);
-            mesh.colored_vertex(
-                egui::pos2(px, py),
-                light.gamma_multiply(opacity * intensity),
-            );
+            let pos = egui::pos2(px, py);
+            mesh.colored_vertex(pos, tint.gamma_multiply(light.sample(pos)));
             if row < rows && col < COLS {
                 let a = row * (COLS + 1) + col;
                 let b = a + COLS + 1;
@@ -94,8 +86,12 @@ pub(crate) fn paint_glow(
         screen: ctx.content_rect(),
     };
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("shell-backlight"), light));
-    ui.painter()
-        .add(glow_mesh(ctx.content_rect(), colour, opacity, rounded));
+    let radius = if rounded {
+        f32::from(theme::WINDOW_RADIUS)
+    } else {
+        0.0
+    };
+    ui.painter().add(glow_mesh(light.screen, light, radius));
 }
 
 #[derive(Clone, Copy)]
@@ -211,6 +207,29 @@ fn rim_mesh(
         }
     }
     mesh
+}
+
+pub(crate) fn menu<R>(ui: &mut Ui, p: &Palette, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    if p.glow.is_none() || ui.is_sizing_pass() {
+        return contents(ui);
+    }
+    let Some(mut light) = ui
+        .ctx()
+        .data(|d| d.get_temp::<Backlight>(egui::Id::new("shell-backlight")))
+    else {
+        return contents(ui);
+    };
+    let tint = ui.painter().add(egui::Shape::Noop);
+    let result = contents(ui);
+    let frame = ui.stack().info.frame;
+    let rect = frame
+        .widget_rect(ui.min_rect())
+        .round_to_pixels(ui.ctx().pixels_per_point());
+    let radius = f32::from(frame.corner_radius.nw);
+    light.strength *= 0.34;
+    ui.painter().set(tint, glow_mesh(rect, light, radius));
+    paint_rim(ui.painter(), rect, radius, 1.0);
+    result
 }
 
 pub(crate) fn rim(painter: &egui::Painter, p: &Palette, rect: Rect, radius: f32, strength: f32) {
@@ -418,6 +437,16 @@ mod tests {
     #[ignore = "renders Afterglow to MOOSIK_UI_CHECK_DIR"]
     fn render_afterglow() {
         use crate::widgets;
+        use egui_kittest::kittest::Queryable;
+
+        let mut options = theme::custom::BUILTIN
+            .iter()
+            .filter_map(|&(name, css)| {
+                let theme = theme::custom::parse(name, css).unwrap();
+                theme.dark.then_some((theme.palette().accent, name))
+            })
+            .collect::<Vec<_>>();
+        options.sort_by_key(|(_, name)| *name);
         let dir = std::path::PathBuf::from(std::env::var_os("MOOSIK_UI_CHECK_DIR").unwrap());
         let palette = theme::custom::parse("Afterglow", include_str!("../../themes/Afterglow.css"))
             .unwrap()
@@ -426,8 +455,11 @@ mod tests {
             ("wide", [920.0, 412.0], None, false),
             ("narrow", [496.0, 496.0], Some([10, 80, 150]), false),
             ("yellow", [920.0, 412.0], Some([255, 255, 0]), true),
+            ("theme-wide", [920.0, 672.0], None, false),
+            ("theme-narrow", [496.0, 766.0], Some([10, 80, 150]), false),
         ] {
             let mut installed = false;
+            let expanded = label.starts_with("theme-");
             let mut harness = egui_kittest::Harness::builder()
                 .with_size(size)
                 .build_ui(|ui| {
@@ -445,6 +477,9 @@ mod tests {
                         .corner_radius(theme::PANEL_RADIUS)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
+                            if expanded {
+                                ui.set_min_height(size[1] - 140.0);
+                            }
                             crate::ui::page_title(ui, &palette, "Settings");
                             ui.horizontal(|ui| {
                                 for name in ["Appearance", "Playback", "Providers", "Shortcuts"] {
@@ -454,15 +489,25 @@ mod tests {
                             ui.add_space(20.0);
                             widgets::setting_group(ui, &palette, Some("Colours"), |ui, group| {
                                 group.row(ui, "Theme", "Hover to preview. Click to keep.", |ui| {
-                                    widgets::swatch_chip(
+                                    widgets::dropdown(
                                         ui,
                                         &palette,
+                                        ui.id().with("scheme-dropdown"),
                                         palette.accent,
                                         "Afterglow",
-                                        false,
-                                        true,
+                                        &options,
                                     );
                                 });
+                                if expanded {
+                                    group.row(
+                                        ui,
+                                        "Your own themes",
+                                        "Drop a theme file in the folder and it appears above.",
+                                        |ui| {
+                                            widgets::outline_button(ui, &palette, "Open folder");
+                                        },
+                                    );
+                                }
                                 group.row(ui, "Adaptive header colour", "", |ui| {
                                     widgets::toggle(
                                         ui,
@@ -499,6 +544,23 @@ mod tests {
                     );
                 });
             harness.step();
+            if expanded {
+                harness.get_by_label("Afterglow").click();
+                for _ in 0..4 {
+                    harness.step();
+                }
+                let pos = harness
+                    .get_all_by_label("Afterglow")
+                    .last()
+                    .unwrap()
+                    .rect()
+                    .center()
+                    + vec2(45.0, 0.0);
+                harness.hover_at(pos);
+                for _ in 0..10 {
+                    harness.step();
+                }
+            }
             let image = harness.render().unwrap();
             image
                 .save(dir.join(format!("afterglow-{label}.png")))
@@ -511,7 +573,20 @@ mod tests {
         let colour = Color32::from_rgb(210, 54, 37);
         let rect = Rect::from_min_size(egui::pos2(12.0, 8.0), vec2(730.0, 575.0));
         for rounded in [false, true] {
-            let mesh = glow_mesh(rect, colour, 0.5, rounded);
+            let radius = if rounded {
+                f32::from(theme::WINDOW_RADIUS)
+            } else {
+                0.0
+            };
+            let mesh = glow_mesh(
+                rect,
+                Backlight {
+                    colour,
+                    strength: 0.5,
+                    screen: rect,
+                },
+                radius,
+            );
             assert!(mesh.is_valid());
             if rounded {
                 let edge = rect.top() + f32::from(theme::WINDOW_RADIUS);

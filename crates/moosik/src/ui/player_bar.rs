@@ -7,7 +7,7 @@ use crate::icons::Icon;
 use crate::model::{EditablePlaylists, LikeStatus, Provider, Track};
 use crate::theme;
 use crate::ui::RowAction;
-use crate::widgets;
+use crate::widgets::{self, MenuPopup};
 
 #[derive(Default)]
 pub(crate) struct PlaylistPicker {
@@ -175,7 +175,7 @@ fn playlist_popup(app: &mut App, ui: &egui::Ui, button: &egui::Response) {
         picker.focus_search = !popup.is_open();
     }
     let choice = popup
-        .show(|ui| {
+        .show_menu(&palette, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 egui::RichText::new("Add to playlist")

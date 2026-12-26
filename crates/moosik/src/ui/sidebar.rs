@@ -15,7 +15,7 @@ use crate::icons::Icon;
 use crate::settings::LibraryItem;
 use crate::theme;
 use crate::ui::{ROW_ART_PT, art_texture, virtual_rows};
-use crate::widgets::{self, ArtShape};
+use crate::widgets::{self, ArtShape, MenuPopup};
 
 use super::organizer::Drag;
 
@@ -257,7 +257,7 @@ fn playlist_header(app: &mut App, ui: &mut egui::Ui, rail: bool) -> Rect {
     egui::Popup::menu(&plus)
         .frame(widgets::menu_frame(ui, &p))
         .width(206.0)
-        .show(|ui| {
+        .show_menu(&p, |ui| {
             if widgets::menu_item(ui, &p, Icon::ListMusic, "New playlist", None).clicked() {
                 app.new_private_playlist(vec![], None);
                 ui.close();
@@ -669,7 +669,7 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool) {
             }
             egui::Popup::context_menu(&tail)
                 .frame(widgets::menu_frame(ui, palette))
-                .show(|ui| {
+                .show_menu(palette, |ui| {
                     if widgets::menu_item(ui, palette, Icon::Folder, "New folder", None).clicked() {
                         folder_action = Some(super::organizer::Action::NewFolder(None));
                         ui.close();

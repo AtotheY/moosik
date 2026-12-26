@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::app::{App, Route};
 use crate::icons::Icon;
 use crate::settings::{LibraryItem, PlaylistLayout};
+use crate::widgets::MenuPopup;
 use crate::{theme, widgets};
 
 #[derive(Default)]
@@ -487,7 +488,7 @@ pub(super) fn folder_interaction(
     egui::Popup::context_menu(response)
         .frame(widgets::menu_frame(ui, p))
         .width(192.0)
-        .show(|ui| {
+        .show_menu(p, |ui| {
             if sidebar
                 && widgets::menu_item(ui, p, Icon::Library, "Open in Library", None).clicked()
             {
@@ -850,7 +851,7 @@ pub(crate) fn grid(app: &mut App, ui: &mut egui::Ui) {
             egui::Popup::context_menu(&card.response)
                 .frame(widgets::menu_frame(ui, &p))
                 .width(192.0)
-                .show(|ui| {
+                .show_menu(&p, |ui| {
                     let pin = !layout.pins.contains(&pl.id)
                         || selected && !view.selected.is_subset(&layout.pins);
                     if widgets::menu_item(

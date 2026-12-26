@@ -45,10 +45,19 @@ fn queue() {
     let dir = std::path::PathBuf::from(
         std::env::var_os("MOOSIK_UI_CHECK_DIR").expect("output directory"),
     );
-    for (size, width) in [("normal", 800.0), ("narrow", 320.0)] {
+    let afterglow =
+        theme::custom::parse("Afterglow", include_str!("../../../themes/Afterglow.css"))
+            .unwrap()
+            .palette();
+    for (size, width, height, palette) in [
+        ("normal", 800.0, 360.0, theme::Palette::dark()),
+        ("narrow", 320.0, 360.0, theme::Palette::dark()),
+        ("mix-wide", 730.0, 620.0, afterglow),
+        ("mix-narrow", 340.0, 540.0, afterglow),
+        ("mix-short", 320.0, 360.0, afterglow),
+    ] {
         let mut images = Images::new();
         let mut stats = Stats::new(false);
-        let palette = theme::Palette::dark();
         let captured =
             serde_json::from_str(include_str!("../../../fixtures/watch-wrapped-radio.json"))
                 .unwrap();
@@ -58,69 +67,109 @@ fn queue() {
                 .iter()
                 .any(|f| f.label == "Familiar" && f.target.params.is_some())
         );
-        let mut initialized = false;
-        let mut h = Harness::builder().with_size([width, 360.0]).build_ui_state(
-            |ui, queue: &mut PlayQueue| {
-                if !initialized {
-                    theme::install(ui.ctx());
-                    theme::apply(ui.ctx(), &palette);
-                    initialized = true;
-                    return; // Named fonts take effect on the next frame.
+        if palette.glow.is_some() {
+            filters = [
+                "All",
+                "Familiar",
+                "Discover",
+                "Popular",
+                "Deep cuts",
+                "Hip hop",
+                "Chill",
+                "Workout",
+                "Romance",
+                "Party",
+                "Trap music",
+                "Cloud rap",
+            ]
+            .into_iter()
+            .map(|label| {
+                let mut filter = filters[0].clone();
+                filter.selected = label == "All";
+                filter.label = label.into();
+                filter.target.playlist_id = if label == "Hip hop" {
+                    "RDATg-test"
+                } else {
+                    "mix"
                 }
-                egui::Frame::new()
-                    .fill(palette.card_fill())
-                    .inner_margin(theme::PAGE_INSET_X as i8)
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        ui::page_title(ui, &palette, "Queue");
-                        let upcoming = queue.upcoming(RepeatMode::Off, None);
-                        if upcoming.is_empty() {
-                            empty_state(ui, &palette);
-                            return;
-                        }
-                        ui::queue_edit::prepare(
-                            crate::ui::queue_edit::Scope::Personal,
-                            ui,
-                            queue.edit_stamp(),
-                            &upcoming,
-                        );
-                        ui::queue_edit::toolbar(
-                            crate::ui::queue_edit::Scope::Personal,
-                            ui,
-                            &palette,
-                            "Next up",
-                            false,
-                            |ui| {
-                                if let Some(i) = super::mix_picker(ui, &palette, &filters, false) {
-                                    for (index, f) in filters.iter_mut().enumerate() {
-                                        f.selected = index == i;
+                .into();
+                filter
+            })
+            .collect();
+        }
+        let mut initialized = false;
+        let mut h = Harness::builder()
+            .with_size([width, height])
+            .build_ui_state(
+                |ui, queue: &mut PlayQueue| {
+                    if !initialized {
+                        theme::install(ui.ctx());
+                        theme::apply(ui.ctx(), &palette);
+                        initialized = true;
+                        return; // Named fonts take effect on the next frame.
+                    }
+                    if let Some(glow) = palette.glow {
+                        crate::chrome::paint_background(ui, &palette, false);
+                        crate::chrome::glass::paint_glow(ui, &palette, glow, None, false);
+                    }
+                    egui::Frame::new()
+                        .fill(palette.shell_fill())
+                        .inner_margin(theme::PAGE_INSET_X as i8)
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            ui::page_title(ui, &palette, "Queue");
+                            let upcoming = queue.upcoming(RepeatMode::Off, None);
+                            if upcoming.is_empty() {
+                                empty_state(ui, &palette);
+                                return;
+                            }
+                            ui::queue_edit::prepare(
+                                crate::ui::queue_edit::Scope::Personal,
+                                ui,
+                                queue.edit_stamp(),
+                                &upcoming,
+                            );
+                            ui::queue_edit::toolbar(
+                                crate::ui::queue_edit::Scope::Personal,
+                                ui,
+                                &palette,
+                                "Next up",
+                                false,
+                                |ui| {
+                                    if let Some(i) =
+                                        super::mix_picker(ui, &palette, &filters, false, 24.0)
+                                    {
+                                        for (index, f) in filters.iter_mut().enumerate() {
+                                            f.selected = index == i;
+                                        }
                                     }
-                                }
-                            },
-                        );
-                        ui.add_space(4.0);
-                        let now = Default::default();
-                        let result = ui::spec_rows(
-                            ui,
-                            &palette,
-                            &mut images,
-                            &OfflineArtwork,
-                            &mut stats,
-                            &Default::default(),
-                            upcoming.len(),
-                            upcoming_rows(queue, &upcoming, &now, None, &[], false),
-                        );
-                        if let Some(action) = result.action {
-                            let ui::RowAction::RemoveFromQueue(index) = action else {
-                                panic!("clicking Remove from queue emitted a different row action");
-                            };
-                            assert!(result.click.is_none(), "removing also activated the row");
-                            assert!(queue.remove(index));
-                        }
-                    });
-            },
-            PlayQueue::new(7),
-        );
+                                },
+                            );
+                            ui.add_space(4.0);
+                            let now = Default::default();
+                            let result = ui::spec_rows(
+                                ui,
+                                &palette,
+                                &mut images,
+                                &OfflineArtwork,
+                                &mut stats,
+                                &Default::default(),
+                                upcoming.len(),
+                                upcoming_rows(queue, &upcoming, &now, None, &[], false),
+                            );
+                            if let Some(action) = result.action {
+                                let ui::RowAction::RemoveFromQueue(index) = action else {
+                                    panic!(
+                                        "clicking Remove from queue emitted a different row action"
+                                    );
+                                };
+                                assert!(result.click.is_none(), "removing also activated the row");
+                                assert!(queue.remove(index));
+                            }
+                        });
+                },
+                PlayQueue::new(7),
+            );
         h.step();
         h.get_by_label("Queue is empty");
         screenshot(&mut h, &dir, &format!("{size}-empty"));
@@ -136,9 +185,34 @@ fn queue() {
         h.step();
         h.get_by_label("Tune mix").click();
         h.run();
-        h.get_by_label("Familiar");
+        let familiar = h.get_by_label("Familiar");
+        if palette.glow.is_some() {
+            familiar.hover();
+            h.run();
+            let trigger = h.get_by_label("Tune mix").rect();
+            assert!(h.get_by_label("Song selection").rect().top() > trigger.bottom() + 8.0);
+            assert!(h.get_by_label("Discover").rect().right() < width);
+            if height >= 540.0 {
+                assert!(h.get_by_label("Cloud rap").rect().bottom() < height);
+            }
+        }
         screenshot(&mut h, &dir, &format!("{size}-mix-menu"));
-        h.get_by_label("Familiar").click();
+        if size == "mix-short" {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -420.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            for _ in 0..30 {
+                h.step();
+            }
+            let last = h.get_by_label("Cloud rap");
+            assert!(last.rect().bottom() < height);
+            last.click();
+        } else {
+            h.get_by_label("Familiar").click();
+        }
         h.run();
         assert!(h.query_by_label("Song selection").is_none());
         assert_eq!(h.query_all_by_label("Remove from queue").count(), 3);

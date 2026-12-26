@@ -10,7 +10,7 @@ use crate::app::{App, RepeatMode, SessionMember};
 use crate::icons::Icon;
 use crate::theme;
 use crate::ui::{ListClick, RowSpec, is_active, spec_rows, track_subtitle_no_album};
-use crate::widgets::{self, ArtShape};
+use crate::widgets::{self, ArtShape, MenuPopup};
 use crate::{backend::Backend, images::Images};
 
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
@@ -510,11 +510,61 @@ fn filter_group(filter: &crate::innertube::MixFilter) -> &'static str {
     }
 }
 
+fn mix_option(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    label: &str,
+    selected: bool,
+    segment: Option<f32>,
+) -> egui::Response {
+    let font = theme::semibold(13.0);
+    let width = segment.unwrap_or_else(|| {
+        (widgets::text_width(ui, label, &font) + 24.0).min(ui.max_rect().width())
+    });
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let t = widgets::fade(
+            ui,
+            response.id.with("lit"),
+            response.hovered() || response.has_focus(),
+        );
+        let (fill, fg) = if selected {
+            (widgets::mix(p.accent, p.accent_hover, t), p.on_accent)
+        } else {
+            let base = if segment.is_some() { 0.0 } else { 0.085 };
+            (
+                p.text.gamma_multiply(base + t * 0.09),
+                widgets::mix(
+                    p.secondary,
+                    p.text,
+                    if segment.is_some() { t } else { 0.7 + 0.3 * t },
+                ),
+            )
+        };
+        ui.painter().rect_filled(rect, 15, fill);
+        let text = widgets::truncate_to(ui, label, font.clone(), width - 12.0);
+        ui.painter().text(
+            rect.center() + widgets::press_offset(&response),
+            egui::Align2::CENTER_CENTER,
+            text.as_ref(),
+            font,
+            fg,
+        );
+        if text != label {
+            return response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn mix_picker(
     ui: &mut egui::Ui,
     p: &theme::Palette,
     filters: &[crate::innertube::MixFilter],
     loading: bool,
+    fade: f32,
 ) -> Option<usize> {
     if filters.len() < 2 {
         return None;
@@ -527,9 +577,38 @@ fn mix_picker(
     } else {
         selected.map_or("Tune mix", |f| &f.label)
     };
-    let compact = ui.available_width() < 149.0 || label.chars().count() > 16;
+    let glass = p.glow.is_some();
+    let font = theme::semibold(13.0);
+    let width = widgets::text_width(ui, label, &font) + 48.0;
+    let queue_actions = 2.0 * (30.0 + ui.spacing().item_spacing.x);
+    let compact =
+        label.chars().count() > 16 || ui.available_width() < (width + queue_actions).max(149.0);
     let trigger = if compact {
         widgets::icon_chip(ui, p, Icon::SlidersHorizontal, 16.0)
+    } else if glass {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let t = widgets::fade(
+            ui,
+            response.id.with("lit"),
+            open || response.hovered() || response.has_focus(),
+        );
+        ui.painter().rect_filled(rect, 16, p.control_fill(t));
+        crate::chrome::glass::rim(ui.painter(), p, rect, 16.0, 0.7);
+        let origin = rect.left_center() + widgets::press_offset(&response);
+        Icon::SlidersHorizontal.image(p.accent, 15.0).paint_at(
+            ui,
+            egui::Rect::from_center_size(origin + egui::vec2(18.0, 0.0), egui::Vec2::splat(15.0)),
+        );
+        ui.painter().text(
+            origin + egui::vec2(33.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            p.text,
+        );
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         let response = widgets::outline_button(ui, p, &format!("    {label}"));
         Icon::SlidersHorizontal.image(p.secondary, 12.0).paint_at(
@@ -549,17 +628,32 @@ fn mix_picker(
     let mut picked = None;
     let screen = ui.ctx().content_rect();
     let space = (screen.bottom() - trigger.rect.bottom()).max(trigger.rect.top() - screen.top());
-    let menu_height = (space - 20.0).clamp(80.0, 340.0);
+    let frame = if glass {
+        widgets::menu_frame(ui, p)
+            .inner_margin(14)
+            .corner_radius(theme::PANEL_RADIUS)
+    } else {
+        widgets::menu_frame(ui, p)
+    };
+    let gap = if glass { 8.0 } else { 0.0 };
+    let margin = frame.total_margin().sum();
+    let menu_height = (space - margin.y - gap - 6.0).clamp(65.0, if glass { 460.0 } else { 340.0 });
+    let width = (if glass { 276.0_f32 } else { 244.0 + margin.x }).min(screen.width() - 16.0);
     egui::Popup::menu(&trigger)
-        .frame(widgets::menu_frame(ui, p))
+        .frame(frame)
+        .gap(gap)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .align(egui::RectAlign::BOTTOM_END)
         .layout(egui::Layout::top_down(egui::Align::Min))
-        .width(244.0)
-        .show(|ui| {
-            egui::ScrollArea::vertical()
+        .width(width)
+        .show_menu(p, |ui| {
+            ui.set_width((width - margin.x).max(1.0));
+            let from = widgets::painted_so_far(ui);
+            let scroll = egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
                 .max_height(menu_height)
                 .show(ui, |ui| {
-                    ui.set_width(244.0);
+                    let mut first = true;
                     for group in [
                         "Song selection",
                         "Popularity & releases",
@@ -568,30 +662,54 @@ fn mix_picker(
                         "Decade",
                         "More filters",
                     ] {
-                        let mut items = filters
+                        let items: Vec<_> = filters
                             .iter()
                             .enumerate()
                             .filter(|(_, f)| filter_group(f) == group)
-                            .peekable();
-                        if items.peek().is_none() {
+                            .collect();
+                        if items.is_empty() {
                             continue;
                         }
+                        if !first {
+                            ui.add_space(if glass { 10.0 } else { 5.0 });
+                        }
+                        first = false;
                         ui.label(
                             egui::RichText::new(group)
                                 .font(theme::semibold(12.0))
                                 .color(p.secondary),
                         );
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, f) in items {
-                                let chip = if f.selected {
+                        let segment_width = (ui.available_width() - 6.0) / items.len() as f32;
+                        let segmented = glass
+                            && group == "Song selection"
+                            && items.len() > 1
+                            && items.iter().all(|(_, f)| {
+                                widgets::text_width(ui, &f.label, &theme::semibold(13.0)) + 12.0
+                                    <= segment_width
+                            });
+                        let choices = |ui: &mut egui::Ui| {
+                            if segmented {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                            }
+                            for &(i, f) in &items {
+                                let chip = if glass {
+                                    mix_option(
+                                        ui,
+                                        p,
+                                        &f.label,
+                                        f.selected,
+                                        segmented.then_some(segment_width),
+                                    )
+                                } else if f.selected {
                                     widgets::chip(ui, p, &f.label, true)
                                 } else {
                                     widgets::outline_button(ui, p, &f.label)
                                 };
                                 chip.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
+                                    egui::WidgetInfo::selected(
                                         egui::WidgetType::Button,
-                                        true,
+                                        chip.enabled(),
+                                        f.selected,
                                         &f.label,
                                     )
                                 });
@@ -602,10 +720,21 @@ fn mix_picker(
                                     ui.close();
                                 }
                             }
-                        });
-                        ui.add_space(5.0);
+                        };
+                        if segmented {
+                            egui::Frame::NONE
+                                .inner_margin(3)
+                                .fill(p.window.gamma_multiply(0.42))
+                                .corner_radius(18)
+                                .show(ui, |ui| ui.horizontal(choices));
+                        } else {
+                            ui.horizontal_wrapped(choices);
+                        }
                     }
                 });
+            if glass {
+                widgets::fade_scroll_edges(ui, from, &scroll, fade);
+            }
         });
     picked
 }
@@ -639,8 +768,14 @@ fn queue_contents(app: &mut App, ui: &mut egui::Ui, page: bool) {
         let mut picked = None;
         crate::ui::queue_edit::toolbar(Scope::Personal, ui, &app.palette, title, undo, |ui| {
             if let Some(radio) = app.radio.as_ref().filter(|_| !app.following()) {
-                picked = mix_picker(ui, &app.palette, &radio.filters, radio.tuning.is_some())
-                    .map(|i| radio.filters[i].clone());
+                picked = mix_picker(
+                    ui,
+                    &app.palette,
+                    &radio.filters,
+                    radio.tuning.is_some(),
+                    widgets::scroll_fade(&app.settings),
+                )
+                .map(|i| radio.filters[i].clone());
             }
         });
         if let Some(filter) = picked {
