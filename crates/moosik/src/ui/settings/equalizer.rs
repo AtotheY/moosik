@@ -7,7 +7,7 @@ use crate::chrome::glass;
 use crate::equalizer::{BINS, Bands, Boost, Effect, Equalizer, Genre, HZ, LIMIT, Preset, Sound};
 use crate::icons::Icon;
 use crate::theme::{self, Palette};
-use crate::widgets;
+use crate::widgets::{self, MenuPopup};
 
 #[derive(Default)]
 pub(crate) struct EqualizerEditor {
@@ -252,62 +252,27 @@ impl EqualizerEditor {
 }
 
 fn preset_menu(ui: &mut Ui, p: &Palette, eq: &mut Equalizer, width: f32) {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
     let current = eq.name();
-    let font = theme::semibold(13.0);
-    let label = widgets::truncate_to(ui, current, font.clone(), width - 40.0);
-    ui.painter().rect_filled(
-        rect,
-        16,
-        p.control_fill(if response.hovered() { 1.0 } else { 0.0 }),
-    );
-    glass::rim(ui.painter(), p, rect, 16.0, 0.8);
-    ui.painter().text(
-        rect.left_center() + vec2(13.0, 0.0),
-        Align2::LEFT_CENTER,
-        label.as_ref(),
-        font,
-        p.text,
-    );
-    Icon::ChevronDown.image(p.secondary, 14.0).paint_at(
-        ui,
-        Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(14.0, 14.0)),
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), current)
-    });
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let id = ui.id().with("eq-presets");
+    let response = widgets::dropdown_button(ui, p, id, current, None, Some(width))
         .on_hover_text(format!("Preset · {current}"));
     let mut choice = None;
-    egui::Popup::from_response(&response)
-        .id(ui.id().with("eq-presets"))
-        .kind(egui::PopupKind::Menu)
-        .frame(widgets::menu_frame(ui, p))
-        .layout(Layout::top_down_justified(Align::Min))
+    widgets::dropdown_popup(ui, p, id, &response)
+        .align(egui::RectAlign::BOTTOM_START)
         .width(218.0)
-        .gap(4.0)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .open_memory(response.clicked().then_some(egui::SetOpenCommand::Toggle))
-        .show(|ui| {
-            egui::ScrollArea::vertical()
-                .max_height(236.0)
-                .show(ui, |ui| {
-                    for (label, bands) in eq.choices() {
-                        let row = widgets::text_dropdown_row(ui, p, label, label == current);
-                        row.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                row.enabled(),
-                                label,
-                            )
-                        });
-                        if row.clicked() {
-                            choice = Some(bands);
-                            ui.close();
-                        }
+        .show_menu(p, |ui| {
+            widgets::dropdown_scroll(ui, 7).show(ui, |ui| {
+                for (label, bands) in eq.choices() {
+                    let row = widgets::dropdown_row(ui, p, None, label, label == current);
+                    if label == current && ui.is_sizing_pass() {
+                        row.scroll_to_me(Some(Align::Center));
                     }
-                });
+                    if row.clicked() {
+                        choice = Some(bands);
+                        ui.close();
+                    }
+                }
+            });
         });
     if let Some(bands) = choice {
         eq.sound.auto_genre = false;
@@ -906,6 +871,37 @@ mod tests {
                 .unwrap()
                 .save(dir.join(format!("eq-{label}.png")))
                 .unwrap();
+            if matches!(label, "wide" | "narrow") {
+                for (menu, button, item) in [
+                    (
+                        "presets",
+                        if label == "wide" { "Scoop" } else { "Rock" },
+                        "Warm",
+                    ),
+                    ("effects", "None", "Underwater"),
+                    ("boost", "+3 dB", "+6 dB"),
+                ] {
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, button)
+                        .click();
+                    for _ in 0..4 {
+                        h.step();
+                    }
+                    let pos = h.get_by_label(item).rect().center();
+                    assert!(Rect::from_min_size(egui::Pos2::ZERO, size.into()).contains(pos));
+                    h.hover_at(pos);
+                    for _ in 0..10 {
+                        h.step();
+                    }
+                    h.render()
+                        .unwrap()
+                        .save(dir.join(format!("dropdown-{menu}-{label}.png")))
+                        .unwrap();
+                    h.key_press(Key::Escape);
+                    h.step();
+                    h.step();
+                    assert!(h.query_by_label(item).is_none());
+                }
+            }
         }
     }
 

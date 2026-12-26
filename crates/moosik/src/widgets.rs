@@ -3569,7 +3569,7 @@ fn row_menu_with_button(
         popup = popup.at_pointer_fixed();
     }
     popup
-        .show(|mui| {
+        .show_menu(palette, |mui| {
             let mut choice = None;
             if let Some((scope, index)) = scope.zip(menu.queue_index)
                 && crate::ui::queue_edit::group_menu(scope, mui, palette, index)
@@ -3944,7 +3944,7 @@ pub(crate) fn page_menu_with_layout(
         } else {
             response.clicked().then_some(egui::SetOpenCommand::Toggle)
         })
-        .show(|mui| {
+        .show_menu(palette, |mui| {
             let mut choice = None;
             // Cloned on pick, not per frame: the menu borrows the page's tracks.
             let tracks = || menu.tracks.to_vec();
@@ -4209,7 +4209,7 @@ pub(crate) fn sub_menu<T>(
         .gap(2.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .open(true);
-    let Some(inner) = popup.show(content) else {
+    let Some(inner) = popup.show_menu(palette, content) else {
         ui.ctx().data_mut(|d| d.insert_temp(id, open));
         return None;
     };
@@ -4716,7 +4716,7 @@ fn card_menu(
                 ("ytm-artist-menu", artist.id.as_str()),
             );
             popup
-                .show(|mui| {
+                .show_menu(palette, |mui| {
                     let mut choice = None;
                     if youtube
                         && let Some(target) = &artist.actions.mix
@@ -5128,74 +5128,100 @@ pub fn icon_chip(ui: &mut Ui, palette: &Palette, icon: Icon, glyph: f32) -> egui
     response
 }
 
-/// A chip with a colour dot ahead of its label — the scheme picker, where the label alone says
-/// nothing about what choosing it does. Same two states as [`chip`], same sizing and press
-/// feel, just wider by the dot.
-pub fn swatch_chip(
+pub(crate) fn dropdown_button(
     ui: &mut Ui,
     palette: &Palette,
-    swatch: Color32,
+    id: egui::Id,
     label: &str,
-    selected: bool,
-    chevron: bool,
+    swatch: Option<Color32>,
+    width: Option<f32>,
 ) -> egui::Response {
     let font = theme::semibold(13.0);
-    // A long option name would otherwise size the trigger to the raw text and push it out of
-    // its row; ellipsise at a fixed maximum so the pill stays put.
-    const MAX_CHIP_LABEL: f32 = 180.0;
-    let label = truncate_to(ui, label, font.clone(), MAX_CHIP_LABEL);
-    // See `pill`'s own comment: a galley laid out with a real colour ignores the colour handed
-    // to `painter.galley`, which is how a selected chip once painted its label invisibly.
-    let galley =
-        ui.fonts_mut(|f| f.layout_no_wrap(label.into_owned(), font.clone(), Color32::PLACEHOLDER));
-    const DOT: f32 = 9.0;
-    // A chevron rides 20pt past the label's last letter and needs its own room — a dropdown
-    // whose arrow lands on its label is not a dropdown, it is a smudge.
-    const CHEVRON: f32 = 20.0;
-    let size = vec2(
-        galley.size().x + DOT + 34.0 + u8::from(chevron) as f32 * CHEVRON,
-        32.0,
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-
+    let left = if swatch.is_some() { 28.0 } else { 13.0 };
+    let padding = left + 30.0;
+    let width = width.unwrap_or_else(|| text_width(ui, label, &font).min(180.0) + padding);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+    });
     if ui.is_rect_visible(rect) {
-        let t = lit(ui, &response);
-        let (fill, fg) = if selected {
-            (mix(palette.text, Color32::WHITE, t * 0.4), palette.window)
-        } else {
-            (
-                palette.control_fill(t),
-                mix(palette.secondary, palette.text, t),
-            )
-        };
-        let fill = if held(&response) {
-            fill.gamma_multiply(0.85)
-        } else {
-            fill
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+        let open = egui::Popup::is_id_open(ui.ctx(), id);
+        let t = fade(
+            ui,
+            response.id.with("lit"),
+            open || response.hovered() || response.has_focus(),
+        );
+        let fill = palette.control_fill(t);
+        ui.painter().rect_filled(
+            rect,
+            16,
+            if held(&response) {
+                fill.gamma_multiply(0.85)
+            } else {
+                fill
+            },
+        );
         glass::rim(ui.painter(), palette, rect, 16.0, 1.0);
-        let dot_center = rect.left_center() + vec2(16.0, 0.0);
-        ui.painter().circle_filled(dot_center, DOT / 2.0, swatch);
-        let text_pos = dot_center + vec2(DOT / 2.0 + 8.0, -galley.size().y / 2.0);
-        ui.painter()
-            .galley(text_pos + press_offset(&response), galley, fg);
-        if chevron {
-            // A drawn chevron rather than a glyph: the icon set carries no down-pointing one,
-            // and a character that depends on which face serves "▾" is a font question this
-            // need not ask.
-            let c = rect.right_center() - vec2(16.0, 1.0) + press_offset(&response);
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![c - vec2(4.5, 2.0), c + vec2(4.5, -2.0), c + vec2(0.0, 2.5)],
-                fg,
-                egui::Stroke::NONE,
-            ));
+        let nudge = press_offset(&response);
+        if let Some(swatch) = swatch {
+            ui.painter()
+                .circle_filled(rect.left_center() + vec2(16.0, 0.0) + nudge, 4.5, swatch);
         }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+        let text = truncate_to(ui, label, font.clone(), (width - padding).max(0.0));
+        let colour = mix(palette.secondary, palette.text, t);
+        ui.painter().text(
+            rect.left_center() + vec2(left, 0.0) + nudge,
+            egui::Align2::LEFT_CENTER,
+            text.as_ref(),
+            font,
+            if palette.glow.is_some() {
+                palette.text
+            } else {
+                colour
+            },
+        );
+        let angle = if open { std::f32::consts::PI } else { 0.0 };
+        Icon::ChevronDown
+            .image(colour, 14.0)
+            .rotate(angle, egui::vec2(0.5, 0.5))
+            .paint_at(
+                ui,
+                Rect::from_center_size(
+                    rect.right_center() - vec2(16.0, 0.0) + nudge,
+                    vec2(14.0, 14.0),
+                ),
+            );
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const DROPDOWN_ROW_HEIGHT: f32 = 32.0;
+const DROPDOWN_LABEL_X: f32 = 14.0;
+const DROPDOWN_CHECK_SPACE: f32 = 29.0;
+
+pub(crate) fn dropdown_scroll(ui: &Ui, rows: usize) -> egui::ScrollArea {
+    let gap = ui.spacing().item_spacing.y;
+    egui::ScrollArea::vertical()
+        .max_height((DROPDOWN_ROW_HEIGHT + gap) * rows as f32 - gap)
+        .animated(false)
+}
+
+pub(crate) fn dropdown_popup<'a>(
+    ui: &Ui,
+    palette: &Palette,
+    id: egui::Id,
+    response: &'a egui::Response,
+) -> egui::Popup<'a> {
+    egui::Popup::from_response(response)
+        .id(id)
+        .kind(egui::PopupKind::Menu)
+        .frame(menu_frame(ui, palette))
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .align(egui::RectAlign::BOTTOM_END)
+        .width(DROPDOWN_WIDTH)
+        .gap(4.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .open_memory(response.clicked().then_some(egui::SetOpenCommand::Toggle))
 }
 
 /// A dropdown: a pill button showing the current choice — its swatch, its label, a chevron —
@@ -5221,35 +5247,17 @@ pub fn dropdown(
     current: &str,
     options: &[(Color32, &str)],
 ) -> DropdownResult {
-    let response = swatch_chip(ui, palette, current_swatch, current, false, true);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
+    let response = dropdown_button(ui, palette, id, current, Some(current_swatch), None);
     let mut result = DropdownResult::default();
-    let popup = egui::Popup::from_response(&response)
-        .id(id)
-        .kind(egui::PopupKind::Menu)
-        .frame(menu_frame(ui, palette))
-        .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .align(egui::RectAlign::BOTTOM_START)
-        .width(DROPDOWN_WIDTH)
-        .gap(4.0)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        // Toggle, like the page's ••• menu: the button opens from a primary click, and the
-        // context-menu pattern (primary closes) would kill it on the very click that opened it.
-        .open_memory(if response.clicked() {
-            Some(egui::SetOpenCommand::Toggle)
-        } else {
-            None
-        });
-    popup.show(|mui| {
-        egui::ScrollArea::vertical()
+    dropdown_popup(ui, palette, id, &response).show_menu(palette, |mui| {
+        dropdown_scroll(mui, 9)
             .id_salt(("ytm-dropdown-scroll", id))
-            .max_height(320.0)
             .show(mui, |mui| {
                 for (i, (swatch, label)) in options.iter().enumerate() {
-                    let row = dropdown_row(mui, palette, *swatch, label, current == *label);
+                    let row = dropdown_row(mui, palette, Some(*swatch), label, current == *label);
+                    if current == *label && mui.is_sizing_pass() {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
                     if row.hovered() || row.has_focus() {
                         result.preview = Some(i);
                     }
@@ -5262,59 +5270,6 @@ pub fn dropdown(
     });
     result.open = result.selected.is_none() && egui::Popup::is_id_open(ui.ctx(), id);
     result
-}
-
-/// One row inside a [`dropdown`]: a swatch dot, a label, and a tick on the choice in force.
-fn dropdown_row(
-    ui: &mut Ui,
-    palette: &Palette,
-    swatch: Color32,
-    label: &str,
-    selected: bool,
-) -> egui::Response {
-    let height = 32.0;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let t = lit(ui, &response);
-        if let Some(fill) = state_fill(ui, palette, &response) {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL + 2), fill);
-        }
-        let fg = mix(palette.secondary, palette.text, t);
-        let nudge = press_offset(&response);
-        ui.painter()
-            .circle_filled(rect.left_center() + vec2(18.0, 0.0) + nudge, 4.5, swatch);
-        crate::emoji::paint_line(
-            ui,
-            rect.left_center() + vec2(32.0, 0.0) + nudge,
-            &truncate_to(
-                ui,
-                label,
-                theme::medium(13.0),
-                (rect.width() - 32.0 - 24.0).max(0.0),
-            ),
-            theme::medium(13.0),
-            fg,
-        );
-        if selected {
-            // A drawn tick rather than "✓": whether a face serves U+2713 is a font question
-            // this need not ask, and two strokes are the mark everywhere else in the app too.
-            let c = rect.right_center() - vec2(14.0, 1.0) + nudge;
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    c + vec2(-4.0, 0.0),
-                    c + vec2(-1.0, 3.0),
-                    c + vec2(4.0, -4.0),
-                ],
-                egui::Stroke::new(2.0, palette.accent),
-            ));
-        }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-    }
-    response
 }
 
 /// A dropdown triggered by a plain icon rather than a labelled pill — for a choice with no
@@ -5357,14 +5312,7 @@ pub(crate) fn text_dropdown_with_label(
     current: &str,
     options: &[&str],
 ) -> Option<usize> {
-    let response = chip(ui, palette, &format!("{label}   "), false);
-    Icon::ChevronDown.image(palette.secondary, 14.0).paint_at(
-        ui,
-        Rect::from_center_size(
-            response.rect.right_center() - vec2(14.0, 0.0),
-            vec2(14.0, 14.0),
-        ),
-    );
+    let response = dropdown_button(ui, palette, id, label, None, None);
     dropdown_options(ui, palette, id, response, current, options)
 }
 
@@ -5377,23 +5325,19 @@ fn dropdown_options(
     options: &[&str],
 ) -> Option<usize> {
     let mut choice = None;
-    let popup = egui::Popup::from_response(&response)
-        .id(id)
-        .kind(egui::PopupKind::Menu)
-        .frame(menu_frame(ui, palette))
-        .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .align(egui::RectAlign::BOTTOM_END)
-        .width(DROPDOWN_WIDTH)
-        .gap(4.0)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .open_memory(if response.clicked() {
-            Some(egui::SetOpenCommand::Toggle)
-        } else {
-            None
-        });
-    popup.show(|mui| {
+    dropdown_popup(ui, palette, id, &response).show_menu(palette, |mui| {
+        let font = theme::medium(13.0);
+        let longest = options
+            .iter()
+            .map(|label| text_width(mui, label, &font))
+            .fold(0.0, f32::max);
+        let margin = mui.stack().info.frame.total_margin().sum().x;
+        let limit =
+            (mui.ctx().content_rect().width() - theme::PAGE_INSET_X * 2.0 - margin).max(0.0);
+        let width = longest.ceil() + DROPDOWN_LABEL_X + DROPDOWN_CHECK_SPACE;
+        mui.set_width(width.max(DROPDOWN_WIDTH - margin).min(limit));
         for (i, label) in options.iter().enumerate() {
-            let row = text_dropdown_row(mui, palette, label, current == *label);
+            let row = dropdown_row(mui, palette, None, label, current == *label);
             if row.clicked() {
                 choice = Some(i);
                 mui.close();
@@ -5403,54 +5347,99 @@ fn dropdown_options(
     choice
 }
 
-/// One row inside an [`icon_dropdown`]: a label and a tick on the choice in force — no swatch,
-/// unlike [`dropdown_row`], since there is nothing here for a colour to mean.
-pub(crate) fn text_dropdown_row(
+pub(crate) fn dropdown_row(
     ui: &mut Ui,
     palette: &Palette,
+    swatch: Option<Color32>,
     label: &str,
     selected: bool,
 ) -> egui::Response {
-    let height = 32.0;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), DROPDOWN_ROW_HEIGHT),
+        Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            response.enabled(),
+            selected,
+            label,
+        )
+    });
     if ui.is_rect_visible(rect) {
-        let t = lit(ui, &response);
-        if let Some(fill) = state_fill(ui, palette, &response) {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL + 2), fill);
-        }
-        let fg = mix(palette.secondary, palette.text, t);
+        let fg = menu_highlight(ui, palette, &response, selected);
         let nudge = press_offset(&response);
+        let left = if let Some(swatch) = swatch {
+            ui.painter()
+                .circle_filled(rect.left_center() + vec2(18.0, 0.0) + nudge, 4.5, swatch);
+            32.0
+        } else {
+            DROPDOWN_LABEL_X
+        };
+        let font = theme::medium(13.0);
+        let text = truncate_to(
+            ui,
+            label,
+            font.clone(),
+            (rect.width() - left - DROPDOWN_CHECK_SPACE).max(0.0),
+        );
         crate::emoji::paint_line(
             ui,
-            rect.left_center() + vec2(14.0, 0.0) + nudge,
-            &truncate_to(
-                ui,
-                label,
-                theme::medium(13.0),
-                (rect.width() - 14.0 - 24.0).max(0.0),
-            ),
-            theme::medium(13.0),
+            rect.left_center() + vec2(left, 0.0) + nudge,
+            &text,
+            font,
             fg,
         );
         if selected {
-            // The same drawn tick `dropdown_row` uses, not "✓" — see its own comment for why.
-            let c = rect.right_center() - vec2(14.0, 1.0) + nudge;
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    c + vec2(-4.0, 0.0),
-                    c + vec2(-1.0, 3.0),
-                    c + vec2(4.0, -4.0),
-                ],
-                egui::Stroke::new(2.0, palette.accent),
-            ));
-        }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            Icon::Check.image(palette.accent, 15.0).paint_at(
+                ui,
+                Rect::from_center_size(
+                    rect.right_center() - vec2(15.0, 0.0) + nudge,
+                    vec2(15.0, 15.0),
+                ),
+            );
         }
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(crate) fn menu_highlight(
+    ui: &Ui,
+    palette: &Palette,
+    response: &egui::Response,
+    selected: bool,
+) -> Color32 {
+    let rect = response.rect;
+    if palette.glow.is_none() {
+        if let Some(fill) = state_fill(ui, palette, response) {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL + 2), fill);
+        }
+        return mix(palette.secondary, palette.text, lit(ui, response));
+    }
+    let t = fade(
+        ui,
+        response.id.with("lit"),
+        response.hovered() || response.has_focus(),
+    );
+    let active = if held(response) { 1.4 } else { t };
+    if selected || active > 0.001 {
+        let radius = palette.highlight_radius();
+        let fill = if selected {
+            palette.accent.gamma_multiply(0.18 + 0.07 * active)
+        } else {
+            palette.text.gamma_multiply(0.11 * active)
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        if t > 0.001 {
+            glass::rim(ui.painter(), palette, rect, f32::from(radius.nw), 0.56 * t);
+        }
+    }
+    if selected {
+        palette.text
+    } else {
+        mix(palette.secondary, palette.text, t)
+    }
 }
 
 /// [`toggle`], greyed and inert when `enabled` is false — for a setting that has nothing to
@@ -5910,6 +5899,24 @@ pub fn rate_button(
     response
 }
 
+pub(crate) trait MenuPopup {
+    fn show_menu<R>(
+        self,
+        palette: &Palette,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<egui::InnerResponse<R>>;
+}
+
+impl MenuPopup for egui::Popup<'_> {
+    fn show_menu<R>(
+        self,
+        palette: &Palette,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<egui::InnerResponse<R>> {
+        self.show(|ui| glass::menu(ui, palette, contents))
+    }
+}
+
 /// The frame every menu and dropdown opens in. On a dark scheme it takes the chips' `surface`
 /// — a step lighter than the card it opens over, which is what reads as nearer on a dark page;
 /// the darker popup fill it used to have looked sunk into the page. A light scheme keeps its
@@ -5917,6 +5924,19 @@ pub fn rate_button(
 /// crisp outline, and a short, tight shadow grounds that edge instead of haloing the menu.
 /// Corners at 12, so the rows' 6 pt highlight sits evenly inside the 6 pt margin.
 pub(crate) fn menu_frame(ui: &Ui, palette: &Palette) -> egui::Frame {
+    if palette.glow.is_some() {
+        return egui::Frame::popup(ui.style())
+            .fill(palette.overlay.gamma_multiply(0.986))
+            .stroke(egui::Stroke::new(1.0, palette.text.gamma_multiply(0.08)))
+            .corner_radius(palette.highlight_radius().nw + 7)
+            .inner_margin(6)
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 20,
+                spread: 0,
+                color: palette.shadow,
+            });
+    }
     egui::Frame::popup(ui.style())
         .fill(if palette.dark {
             palette.surface
@@ -6008,12 +6028,7 @@ fn menu_row(
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let t = lit(ui, &response);
-        if let Some(fill) = state_fill(ui, palette, &response) {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL + 2), fill);
-        }
-        let fg = mix(palette.secondary, palette.text, t);
+        let fg = menu_highlight(ui, palette, &response, trailing == Some("✓"));
         let nudge = press_offset(&response);
         let label_x = if let Some(icon) = icon {
             icon.image(fg, 15.0).paint_at(
@@ -6258,6 +6273,103 @@ pub fn volume_slider(ui: &mut Ui, palette: &Palette, volume: f64, unmute_to: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ui-check")]
+    #[test]
+    fn dropdown_previews_until_dismissed_and_selects_only_on_click() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let glow = theme::custom::parse("Afterglow", include_str!("../themes/Afterglow.css"))
+            .unwrap()
+            .palette();
+        let dark = Palette::dark();
+        let options = [(glow.accent, "Afterglow"), (dark.accent, "Classic Dark")];
+        let mut installed = false;
+        let mut h = Harness::builder().with_size([360.0, 260.0]).build_ui_state(
+            |ui, state: &mut DropdownResult| {
+                if !installed {
+                    theme::install(ui.ctx());
+                    installed = true;
+                    return;
+                }
+                let palette = if state.preview == Some(1) && state.open {
+                    dark
+                } else {
+                    glow
+                };
+                theme::apply(ui.ctx(), &palette);
+                if let Some(colour) = palette.glow {
+                    glass::paint_glow(ui, &palette, colour, None, false);
+                }
+                *state = dropdown(
+                    ui,
+                    &palette,
+                    ui.id().with("theme"),
+                    glow.accent,
+                    "Afterglow",
+                    &options,
+                );
+            },
+            DropdownResult::default(),
+        );
+        h.step();
+        h.step();
+        h.get_by_label("Afterglow").click();
+        h.step();
+        h.step();
+        assert!(h.state().open);
+        h.get_by_label("Classic Dark").hover();
+        h.step();
+        h.step();
+        assert_eq!(h.state().preview, Some(1));
+        assert!(h.state().selected.is_none());
+        h.key_press(egui::Key::Escape);
+        h.step();
+        h.step();
+        assert!(!h.state().open);
+        assert!(h.state().selected.is_none() && h.state().preview.is_none());
+        h.get_by_label("Afterglow").click();
+        h.step();
+        h.step();
+        h.get_by_label("Classic Dark").click();
+        h.step();
+        assert_eq!(h.state().selected, Some(1));
+        assert!(!h.state().open);
+    }
+
+    #[cfg(feature = "ui-check")]
+    #[test]
+    fn dropdown_fits_source_label_and_checkmark() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let p = Palette::dark();
+        let options = ["All", "Downloaded YouTube Music"];
+        let mut installed = false;
+        let mut h = Harness::builder().with_size([360.0, 260.0]).build_ui_state(
+            |ui, state: &mut (f32, Option<usize>)| {
+                if !installed {
+                    theme::install(ui.ctx());
+                    theme::apply(ui.ctx(), &p);
+                    installed = true;
+                    return;
+                }
+                state.0 = text_width(ui, options[1], &theme::medium(13.0));
+                state.1 = text_dropdown(ui, &p, ui.id().with("source"), options[0], &options);
+            },
+            (0.0, None),
+        );
+        h.step();
+        h.step();
+        h.get_by_label("All").click();
+        h.step();
+        h.step();
+        let row = h.get_by_label(options[1]);
+        assert!(row.rect().width() >= h.state().0 + DROPDOWN_LABEL_X + DROPDOWN_CHECK_SPACE);
+        assert!(row.rect().left() >= 0.0 && row.rect().right() <= 360.0);
+        row.click();
+        h.step();
+        assert_eq!(h.state().1, Some(1));
+    }
 
     #[test]
     fn streaming_source_badges_require_both_accounts() {

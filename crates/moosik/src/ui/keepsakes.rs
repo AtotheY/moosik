@@ -1,6 +1,7 @@
 //! Listening keepsakes: the collection shelf, player artwork and artist-pass sheet.
 use crate::listening::awards::SongRank;
 use crate::listening::collection::{ArtistPass, TIERS};
+use crate::widgets::MenuPopup;
 use crate::{app_icon::AppIcon, icons::Icon, theme, widgets};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 
@@ -237,7 +238,7 @@ fn pass_details(ui: &Ui, hit: egui::Response, p: &theme::Palette, pass: &ArtistP
     if !pass.stamps.is_empty() {
         egui::Popup::menu(&hit)
             .frame(widgets::menu_frame(ui, p))
-            .show(|ui| {
+            .show_menu(p, |ui| {
                 for (tier, stamp) in TIERS.iter().zip(&pass.stamps) {
                     ui.label(
                         egui::RichText::new(format!("{tier} · {}", stamp.day))

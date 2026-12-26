@@ -337,12 +337,20 @@ pub(crate) fn search_box(
     let screen = ui.ctx().content_rect();
     let width = PANEL_W.min(screen.width() - 2.0 * PANEL_MARGIN);
     let left = pill.left().min(screen.right() - PANEL_MARGIN - width);
-    let top = egui::pos2(left, pill.top());
+    let detached = p.glow.is_some() && pill.width() >= 210.0;
+    let top = egui::pos2(
+        left,
+        if detached {
+            pill.bottom() + 7.0
+        } else {
+            pill.top()
+        },
+    );
     // egui first lays an area out disabled, only to measure it, and a disabled field gives up
     // focus. For that pass the field stays in the bar.
     let area = panel_id();
     let measured = egui::AreaState::load(ui.ctx(), area).is_some_and(|area| area.size.is_some());
-    if !measured {
+    if detached || !measured {
         closed(ui, p, pill, focused, state, &mut out);
     }
     let mut chosen = None;
@@ -356,17 +364,21 @@ pub(crate) fn search_box(
                 .corner_radius(CornerRadius::same(PANEL_RADIUS))
                 .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
-                    ui.set_width(width - 2.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.allocate_exact_size(vec2(width - 2.0, HEIGHT - 1.0), Sense::hover());
-                    let bar = Rect::from_min_size(top, vec2(width, HEIGHT));
-                    if measured {
-                        field(ui, p, bar, state, &mut out);
-                    }
-                    divider(ui, p);
-                    chosen = list(ui, p, cursor, screen.bottom(), state, &mut out);
-                    divider(ui, p);
-                    footer(ui, p, state, &mut out);
+                    crate::chrome::glass::menu(ui, p, |ui| {
+                        ui.set_width(width - 2.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if !detached {
+                            ui.allocate_exact_size(vec2(width - 2.0, HEIGHT - 1.0), Sense::hover());
+                            let bar = Rect::from_min_size(top, vec2(width, HEIGHT));
+                            if measured {
+                                field(ui, p, bar, state, &mut out);
+                            }
+                            divider(ui, p);
+                        }
+                        chosen = list(ui, p, cursor, screen.bottom(), state, &mut out);
+                        divider(ui, p);
+                        footer(ui, p, state, &mut out);
+                    })
                 });
         })
         .response
@@ -430,23 +442,35 @@ fn closed(
     let lit = ui
         .ctx()
         .animate_bool_with_time(search_id().with("lit"), hovered || focused, 0.12);
-    ui.painter().rect(
-        pill,
-        CornerRadius::same((HEIGHT / 2.0) as u8),
-        p.control_fill(lit),
-        egui::Stroke::new(
-            1.0,
-            if p.glow.is_some() {
-                p.accent.gamma_multiply(if focused { 0.65 } else { 0.06 })
-            } else if focused {
-                p.outline
-            } else {
-                p.glass(p.surface)
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
-    crate::chrome::glass::rim(ui.painter(), p, pill, HEIGHT * 0.5, 1.0);
+    let radius = CornerRadius::same((HEIGHT / 2.0) as u8);
+    if p.glow.is_some() {
+        ui.painter()
+            .rect_filled(pill, radius, p.control_fill(0.55 * lit));
+        crate::chrome::glass::rim(ui.painter(), p, pill, HEIGHT * 0.5, 0.55 + 0.3 * lit);
+        if focused {
+            ui.painter().rect_stroke(
+                pill,
+                radius,
+                egui::Stroke::new(1.0, p.accent.gamma_multiply(0.4)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    } else {
+        ui.painter().rect(
+            pill,
+            radius,
+            p.control_fill(lit),
+            egui::Stroke::new(
+                1.0,
+                if focused {
+                    p.outline
+                } else {
+                    p.glass(p.surface)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
     let response = field(ui, p, pill, state, out);
     // With no panel open Enter is the field's own: search exactly what was typed.
     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -515,8 +539,16 @@ fn field(
 
 fn divider(ui: &mut Ui, p: &Palette) {
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .rect_filled(line, 0.0, p.outline.gamma_multiply(0.55));
+    if p.glow.is_some() {
+        ui.painter().rect_filled(
+            line.shrink2(vec2(16.0, 0.0)),
+            0.0,
+            p.text.gamma_multiply(0.1),
+        );
+    } else {
+        ui.painter()
+            .rect_filled(line, 0.0, p.outline.gamma_multiply(0.55));
+    }
 }
 
 /// The rows. Returns the one that was clicked.
@@ -605,11 +637,13 @@ fn draw_row(
     let lit = selected || ui.rect_contains_pointer(rect);
     let t = widgets::lit(ui, response).max(if lit { 1.0 } else { 0.0 });
     if t > 0.001 {
-        ui.painter().rect_filled(
-            rect,
-            p.highlight_radius(),
-            widgets::mix(p.surface, p.surface_hover, t),
-        );
+        let fill = if p.glow.is_some() {
+            p.accent
+                .gamma_multiply((if selected { 0.18 } else { 0.11 }) * t)
+        } else {
+            widgets::mix(p.surface, p.surface_hover, t)
+        };
+        ui.painter().rect_filled(rect, p.highlight_radius(), fill);
     }
     let slot = Rect::from_center_size(
         rect.left_center() + vec2(10.0 + ART / 2.0, 0.0),

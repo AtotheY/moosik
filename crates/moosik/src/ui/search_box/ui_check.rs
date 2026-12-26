@@ -91,9 +91,19 @@ fn search() {
     let dir = std::path::PathBuf::from(
         std::env::var_os("MOOSIK_UI_CHECK_DIR").expect("output directory"),
     );
-    let palette = Palette::dark();
-    for (size, width) in [("normal", 900.0), ("narrow", 490.0)] {
+    let afterglow =
+        theme::custom::parse("Afterglow", include_str!("../../../themes/Afterglow.css"))
+            .unwrap()
+            .palette();
+    for (size, width, palette) in [
+        ("normal", 900.0, Palette::dark()),
+        ("narrow", 490.0, Palette::dark()),
+        ("search-wide", 720.0, afterglow),
+        ("search-narrow", 390.0, afterglow),
+        ("search-tight", 320.0, afterglow),
+    ] {
         for (name, query, rows, both) in [
+            ("closed", "", vec![], true),
             ("recent", "", recents(), true),
             ("one-account", "", recents(), false),
             ("typing", "north", typing(true), true),
@@ -111,15 +121,20 @@ fn search() {
                         widgets::set_streaming_source_badges(ui.ctx(), both, both);
                         return; // Named fonts take effect on the next frame.
                     }
-                    if frames == 2 {
+                    if frames == 2 && !rows.is_empty() {
                         ui.memory_mut(|m| m.request_focus(search_id()));
                     }
                     ui.painter()
                         .rect_filled(ui.ctx().content_rect(), 0.0, palette.window);
+                    if let Some(glow) = palette.glow {
+                        crate::chrome::glass::paint_glow(ui, &palette, glow, None, false);
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.add_space(72.0);
-                        let (pill, _) = ui.allocate_exact_size(vec2(280.0, HEIGHT), Sense::hover());
+                        let input_width = if size == "search-tight" { 96.0 } else { 280.0 };
+                        let (pill, _) =
+                            ui.allocate_exact_size(vec2(input_width, HEIGHT), Sense::hover());
                         let mut state = BoxState {
                             query: &mut query,
                             rows: &rows,
@@ -137,7 +152,14 @@ fn search() {
                 h.step();
             }
             assert_eq!(h.state().rows.len(), rows.len(), "{size} {name}");
-            h.get_by_label(&rows[1].title).hover();
+            if !rows.is_empty() {
+                let panel = h.state().panel.unwrap();
+                assert!(panel.left() >= 0.0 && panel.right() <= width && panel.bottom() <= 480.0);
+                if size == "search-tight" {
+                    assert!(panel.width() > 280.0 && panel.top() < HEIGHT);
+                }
+                h.get_by_label(&rows[1].title).hover();
+            }
             for _ in 0..12 {
                 h.step();
             }

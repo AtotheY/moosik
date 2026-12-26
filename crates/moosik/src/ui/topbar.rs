@@ -19,7 +19,7 @@ use crate::app::{App, Route};
 use crate::chrome;
 use crate::icons::Icon;
 use crate::theme;
-use crate::widgets;
+use crate::widgets::{self, MenuPopup};
 
 /// How wide the search pill is at most, and how small it is allowed to get before the bar is
 /// just too narrow to hold everything — the magnifier and a few letters. Only a window at its
@@ -280,21 +280,30 @@ fn account_menu_identity(
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let mut truncated = false;
     if ui.is_rect_visible(rect) {
-        let t = widgets::lit(ui, &response);
-        let base = if selected {
-            widgets::mix(p.surface, p.surface_active, 0.45)
+        let fg = if p.glow.is_some() {
+            widgets::menu_highlight(ui, &p, &response, selected)
         } else {
-            p.surface
+            let t = widgets::lit(ui, &response);
+            let base = if selected {
+                widgets::mix(p.surface, p.surface_active, 0.45)
+            } else {
+                p.surface
+            };
+            let fill = if response.is_pointer_button_down_on() {
+                p.surface_active
+            } else {
+                widgets::mix(base, p.surface_hover, t)
+            };
+            if selected || t > 0.001 || response.is_pointer_button_down_on() {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL + 2), fill);
+            }
+            if selected {
+                p.text
+            } else {
+                widgets::mix(p.secondary, p.text, t)
+            }
         };
-        let fill = if response.is_pointer_button_down_on() {
-            p.surface_active
-        } else {
-            widgets::mix(base, p.surface_hover, t)
-        };
-        if selected || t > 0.001 || response.is_pointer_button_down_on() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL + 2), fill);
-        }
         let nudge = widgets::press_offset(&response);
         let photo_rect = Rect::from_center_size(
             rect.left_center() + vec2(18.0, 0.0) + nudge,
@@ -318,17 +327,7 @@ fn account_menu_identity(
             (rect.right() - reserve - text_pos.x).max(0.0),
         );
         truncated = label.as_ref() != name;
-        crate::emoji::paint_line(
-            ui,
-            text_pos,
-            &label,
-            theme::medium(13.0),
-            if selected {
-                p.text
-            } else {
-                widgets::mix(p.secondary, p.text, t)
-            },
-        );
+        crate::emoji::paint_line(ui, text_pos, &label, theme::medium(13.0), fg);
         if selected {
             Icon::Check.image(p.text, 15.0).paint_at(
                 ui,
@@ -347,7 +346,8 @@ fn account_menu_identity(
 }
 
 fn account_menu(app: &mut App, ui: &mut Ui, chip: &egui::Response) {
-    let frame = widgets::menu_frame(ui, &app.palette);
+    let palette = app.palette;
+    let frame = widgets::menu_frame(ui, &palette);
     let frame_margin = frame.total_margin().sum();
     let screen = ui.ctx().content_rect();
     let width = widgets::MENU_WIDTH.min((screen.width() - 16.0).max(frame_margin.x));
@@ -378,7 +378,7 @@ fn account_menu(app: &mut App, ui: &mut Ui, chip: &egui::Response) {
     let youtube_connected = connected.contains(&crate::model::Provider::YouTubeMusic);
     let has_profile = !connected.is_empty();
     let mut choice = None;
-    popup.show(|mui| {
+    popup.show_menu(&palette, |mui| {
         mui.set_width(content_width);
         mui.set_max_height(max_height);
         mui.spacing_mut().item_spacing.y = 2.0;
