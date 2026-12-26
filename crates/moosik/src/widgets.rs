@@ -8,6 +8,7 @@
 
 use egui::{Color32, CornerRadius, Rect, Sense, Ui, vec2};
 
+use crate::chrome::glass;
 use crate::icons::Icon;
 use crate::theme::{self, Palette};
 
@@ -353,7 +354,7 @@ pub fn icon_button(
         let t = lit(ui, &response);
         if let Some(fill) = shell_state_fill(ui, palette, &response) {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
+                .rect_filled(rect, palette.highlight_radius(), fill);
         }
         let fg = if active {
             palette.accent
@@ -395,6 +396,13 @@ pub fn play_button(ui: &mut Ui, palette: &Palette, playing: bool, diameter: f32)
         };
         let r = diameter / 2.0 * scale;
         ui.painter().circle_filled(rect.center(), r, fill);
+        glass::rim(
+            ui.painter(),
+            palette,
+            Rect::from_center_size(rect.center(), vec2(r * 2.0, r * 2.0)),
+            r,
+            1.15,
+        );
 
         let glyph = if playing {
             Icon::PauseFilled
@@ -498,7 +506,7 @@ pub fn nav_item(
         };
         if let Some(fill) = fill {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
+                .rect_filled(rect, palette.highlight_radius(), fill);
         }
 
         let fg = if selected {
@@ -1416,7 +1424,7 @@ fn corner_clearance(rad: f32, inset_x: f32) -> f32 {
 /// clip stops [`corner_clearance`] short of both edges instead. Call before the card's content
 /// is laid out; scroll areas inherit the clip.
 pub(crate) fn clip_card_content(ui: &mut Ui, card: egui::Rect, inset_x: f32, palette: &Palette) {
-    if !palette.translucent() {
+    if !palette.layered_panels() {
         return;
     }
     let close = corner_clearance(crate::theme::PANEL_RADIUS as f32, inset_x);
@@ -1459,7 +1467,7 @@ fn notch_rows(card: egui::Rect, rad: f32, inset_x: f32) -> [Vec<(f32, f32, f32)>
 /// this the rounded clip egui cannot do. A translucent gutter has no such colour: there this
 /// paints nothing, and [`clip_card_content`] keeps the content out of the corners instead.
 pub(crate) fn paint_corner_notches(ui: &Ui, card: egui::Rect, inset_x: f32, palette: &Palette) {
-    if palette.translucent() || card.width() <= 0.0 || card.height() <= 0.0 {
+    if palette.layered_panels() || card.width() <= 0.0 || card.height() <= 0.0 {
         return;
     }
     let colour = palette.window;
@@ -1502,11 +1510,12 @@ pub(crate) struct CardEdge {
     layer: egui::LayerId,
     card: egui::Rect,
     colour: Option<Color32>,
+    glass: bool,
 }
 
 impl CardEdge {
     pub(crate) fn new(ui: &Ui, card: egui::Rect, palette: &Palette) -> Self {
-        let colour = (!palette.translucent() && palette.card_edge().is_some()).then(|| {
+        let colour = (!palette.layered_panels() && palette.card_edge().is_some()).then(|| {
             palette
                 .panel
                 .lerp_to_gamma(palette.text, crate::theme::CARD_EDGE_STRENGTH)
@@ -1516,12 +1525,18 @@ impl CardEdge {
             layer: ui.layer_id(),
             card,
             colour,
+            glass: palette.glow.is_some() && palette.card_outline,
         }
     }
 }
 
 impl Drop for CardEdge {
     fn drop(&mut self) {
+        if self.glass {
+            let painter = egui::Painter::new(self.ctx.clone(), self.layer, self.card);
+            glass::panel_rim(&painter, self.card);
+            return;
+        }
         let Some(colour) = self.colour else { return };
         let painter = egui::Painter::new(self.ctx.clone(), self.layer, self.card);
         painter.add(
@@ -2883,7 +2898,7 @@ fn track_row_inner<'a>(
         )
     });
     if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(theme::RADIUS);
+        let radius = palette.highlight_radius();
         // The selection (a single click in double-click mode) sits under the hover fill, so the
         // marked row reads at rest and the pointer still lights it.
         if selected {
@@ -4425,7 +4440,7 @@ fn interactive_art_card_with_sources(
     };
 
     if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(theme::RADIUS);
+        let radius = palette.highlight_radius();
         // Geometric, not `hovered()`: the play button's own hit region sits stacked on top of
         // this card and would steal the hover flag the instant the pointer reached it, fading
         // the whole card — button included — out from directly under the pointer. See `fade`'s
@@ -4587,7 +4602,7 @@ pub fn folder_card(
     );
 
     if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(theme::RADIUS);
+        let radius = palette.highlight_radius();
         let t = lit(ui, &response);
         if t > 0.001 {
             ui.painter().add(egui::epaint::RectShape::filled(
@@ -5093,13 +5108,14 @@ pub fn icon_chip(ui: &mut Ui, palette: &Palette, icon: Icon, glyph: f32) -> egui
 
     if ui.is_rect_visible(rect) {
         let t = lit(ui, &response);
-        let fill = palette.glass(mix(palette.surface, palette.surface_hover, t));
+        let fill = palette.control_fill(t);
         let fill = if held(&response) {
             fill.gamma_multiply(0.85)
         } else {
             fill
         };
         ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+        glass::rim(ui.painter(), palette, rect, 16.0, 1.0);
         icon.image(mix(palette.secondary, palette.text, t), glyph)
             .paint_at(
                 ui,
@@ -5148,7 +5164,7 @@ pub fn swatch_chip(
             (mix(palette.text, Color32::WHITE, t * 0.4), palette.window)
         } else {
             (
-                palette.glass(mix(palette.surface, palette.surface_hover, t)),
+                palette.control_fill(t),
                 mix(palette.secondary, palette.text, t),
             )
         };
@@ -5158,6 +5174,7 @@ pub fn swatch_chip(
             fill
         };
         ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+        glass::rim(ui.painter(), palette, rect, 16.0, 1.0);
         let dot_center = rect.left_center() + vec2(16.0, 0.0);
         ui.painter().circle_filled(dot_center, DOT / 2.0, swatch);
         let text_pos = dot_center + vec2(DOT / 2.0 + 8.0, -galley.size().y / 2.0);
@@ -5479,7 +5496,7 @@ pub fn toggle(ui: &mut Ui, palette: &Palette, id: egui::Id, on: &mut bool) -> eg
         let t = ui.ctx().animate_bool_with_time(id, *on, 0.12);
         let track = palette
             .glass(palette.surface_hover)
-            .lerp_to_gamma(palette.accent, t);
+            .lerp_to_gamma(palette.switch_on.unwrap_or(palette.accent), t);
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(11),
@@ -5489,6 +5506,19 @@ pub fn toggle(ui: &mut Ui, palette: &Palette, id: egui::Id, on: &mut bool) -> eg
                 track
             },
         );
+        if palette.glow.is_some() {
+            glass::rim(ui.painter(), palette, rect, 11.0, 0.9);
+            let width = if held(&response) { 25.0 } else { 22.0 };
+            let x = rect.left() + 3.0 + (rect.width() - width - 6.0) * t;
+            let thumb = Rect::from_min_size(egui::pos2(x, rect.top() + 3.0), vec2(width, 16.0));
+            ui.painter().rect_filled(
+                thumb.translate(vec2(0.0, 1.0)),
+                8,
+                Color32::from_black_alpha(48),
+            );
+            ui.painter().rect_filled(thumb, 8, Color32::WHITE);
+            return response;
+        }
         let r = (rect.height() - 6.0) / 2.0;
         let cx = rect.left() + 3.0 + r + t * (rect.width() - 6.0 - 2.0 * r);
         ui.painter().circle_filled(
@@ -5721,9 +5751,13 @@ pub fn setting_group(
         ui.add_space(4.0);
     }
     let inner = ui.available_width() - 32.0;
-    egui::Frame::NONE
-        // Between the page and a chip's own fill, so an unselected chip still shows on it.
-        .fill(palette.glass(mix(palette.panel, palette.surface, 0.4)))
+    let fill = if palette.glow.is_some() {
+        palette.text.gamma_multiply(0.052 * palette.glass_alpha)
+    } else {
+        palette.glass(mix(palette.panel, palette.surface, 0.4))
+    };
+    let group = egui::Frame::NONE
+        .fill(fill)
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
         .inner_margin(egui::Margin::symmetric(16, 0))
         .show(ui, |ui| {
@@ -5735,6 +5769,13 @@ pub fn setting_group(
             };
             contents(ui, &mut group);
         });
+    glass::rim(
+        ui.painter(),
+        palette,
+        group.response.rect,
+        f32::from(theme::RADIUS + 4),
+        0.44,
+    );
     ui.add_space(16.0);
 }
 
@@ -5769,8 +5810,12 @@ fn pill(ui: &mut Ui, palette: &Palette, label: &str, style: PillStyle) -> egui::
                 palette.on_accent,
             ),
             PillStyle::Quiet => (
-                palette.glass(mix(palette.surface, palette.surface_hover, t)),
+                palette.control_fill(t),
                 mix(palette.secondary, palette.text, t),
+            ),
+            PillStyle::Selected if palette.glow.is_some() => (
+                mix(palette.accent, palette.accent_hover, t),
+                palette.on_accent,
             ),
             PillStyle::Selected => (mix(palette.text, Color32::WHITE, t * 0.4), palette.window),
             PillStyle::Outline => (
@@ -5790,6 +5835,7 @@ fn pill(ui: &mut Ui, palette: &Palette, label: &str, style: PillStyle) -> egui::
             fill
         };
         ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+        glass::rim(ui.painter(), palette, rect, 16.0, 1.0);
         if matches!(style, PillStyle::Outline) {
             ui.painter().rect_stroke(
                 rect,

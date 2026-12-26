@@ -10869,6 +10869,23 @@ impl eframe::App for App {
         self.place_traffic_lights(fullscreen || self.fs.open);
 
         chrome::paint_background(ui, &p, rounded);
+        if let Some(glow) = p.glow
+            && !(self.fs.open && self.fs.cinema)
+        {
+            let artwork = if self.settings.adaptive_art_color {
+                let track = self
+                    .shown_device()
+                    .filter(|_| !self.fs.open)
+                    .map(|device| &device.track)
+                    .or(self.now.track.as_ref());
+                track
+                    .and_then(|track| track.thumbnail.as_deref())
+                    .and_then(|url| self.images.dominant(url))
+            } else {
+                None
+            };
+            chrome::glass::paint_glow(ui, &p, glow, artwork, rounded);
+        }
 
         // Ask KWin to blur what the transparency shows through. A no-op call every frame once
         // the size and state settle — `Blur::set` compares against what it last pushed and only
@@ -10946,7 +10963,7 @@ impl eframe::App for App {
                     // see-through card's frame draws it: a solid one's is drawn after its page,
                     // once (`widgets::CardEdge`).
                     .stroke(match p.card_edge() {
-                        Some(c) if p.translucent() => egui::Stroke::new(1.0, c),
+                        Some(c) if p.translucent() && p.glow.is_none() => egui::Stroke::new(1.0, c),
                         _ => egui::Stroke::NONE,
                     })
                     .inner_margin(margin)
@@ -10958,16 +10975,28 @@ impl eframe::App for App {
                 .resizable(false)
                 // No separator line: the gap is the edge, and egui draws one by default.
                 .show_separator_line(false)
-                // No card: the player bar sits directly on the gutter, as the reference does —
-                // and transparent rather than window-coloured, because the gutter is already
-                // painted underneath. Filling it again would stack two alphas and leave the bar
-                // more opaque than the gutter it is supposed to sit on.
                 .frame(
                     egui::Frame::NONE
                         .fill(Color32::TRANSPARENT)
                         .inner_margin(egui::Margin::symmetric(g + 6, 0)),
                 )
                 .show(ui, |ui| {
+                    if p.glow.is_some() {
+                        let bounds = ui
+                            .available_rect_before_wrap()
+                            .shrink2(egui::vec2(-6.0, 5.0));
+                        ui.painter()
+                            .rect_filled(bounds, theme::PANEL_RADIUS, p.shell_fill());
+                        if p.card_outline {
+                            chrome::glass::rim(
+                                ui.painter(),
+                                &p,
+                                bounds,
+                                f32::from(theme::PANEL_RADIUS),
+                                1.0,
+                            );
+                        }
+                    }
                     if self.shown_device().is_some() {
                         ui::device_bar::device_bar(self, ui);
                     } else {
@@ -11025,7 +11054,7 @@ impl eframe::App for App {
                 .resizable(true)
                 .show_separator_line(false)
                 .frame(
-                    card(p.card_fill(), theme::CARD_INSET).outer_margin(egui::Margin {
+                    card(p.shell_fill(), theme::CARD_INSET).outer_margin(egui::Margin {
                         left: g,
                         right: 0,
                         top: if self.lights_over_rail() {
@@ -11111,7 +11140,7 @@ impl eframe::App for App {
                                 .exact_size(half + f32::from(g))
                                 .resizable(false)
                                 .show_separator_line(false)
-                                .frame(card(p.card_fill(), margins).outer_margin(egui::Margin {
+                                .frame(card(p.shell_fill(), margins).outer_margin(egui::Margin {
                                     left: 0,
                                     right: 0,
                                     top: 0,
@@ -11122,7 +11151,7 @@ impl eframe::App for App {
                                 .exact_size(half)
                                 .resizable(false)
                                 .show_separator_line(false)
-                                .frame(card(p.card_fill(), margins))
+                                .frame(card(p.shell_fill(), margins))
                                 .show(ui, |ui| ui::lyrics::panel(self, ui));
                         });
                 } else if show_queue || show_lyrics {
@@ -11131,7 +11160,7 @@ impl eframe::App for App {
                         .size_range(theme::UPNEXT_MIN..=queue_max)
                         .resizable(true)
                         .show_separator_line(false)
-                        .frame(card(p.card_fill(), margins).outer_margin(egui::Margin {
+                        .frame(card(p.shell_fill(), margins).outer_margin(egui::Margin {
                             left: 0,
                             right: g,
                             top: 0,
@@ -11157,7 +11186,7 @@ impl eframe::App for App {
                     .fill(Color32::BLACK)
                     .corner_radius(egui::CornerRadius::same(theme::PANEL_RADIUS))
             } else {
-                card(p.card_fill(), theme::PAGE_INSET)
+                card(p.shell_fill(), theme::PAGE_INSET)
             };
             egui::CentralPanel::default()
                 .frame(content.outer_margin(egui::Margin {

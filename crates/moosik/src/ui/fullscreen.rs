@@ -401,8 +401,10 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
     let video_id = track.video_id.clone();
     let video = app.video_open && track.wide;
 
-    let tint = animated(&ctx, crate::ui::header_wash_colour(app, art_url.as_ref()));
-    background(ui, &p, screen, tint);
+    if p.glow.is_none() {
+        let tint = animated(&ctx, crate::ui::header_wash_colour(app, art_url.as_ref()));
+        background(ui, &p, screen, tint);
+    }
 
     // This view's own placeholders time themselves off the lyrics request, not off a page load
     // (the shell is not drawn, so nothing else is using the timer this frame).

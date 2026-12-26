@@ -228,6 +228,8 @@ pub struct Palette {
     pub dark: bool,
     /// Behind everything, including the rounded window corners.
     pub window: Color32,
+    pub glow: Option<Color32>,
+    pub switch_on: Option<Color32>,
     pub panel: Color32,
     pub surface: Color32,
     pub surface_hover: Color32,
@@ -351,6 +353,53 @@ impl Palette {
     /// A card's fill as painted. Composites with [`Self::window_fill`] underneath it.
     pub fn card_fill(&self) -> Color32 {
         self.panel.gamma_multiply(self.card_alpha)
+    }
+
+    pub(crate) fn shell_fill(&self) -> Color32 {
+        if self.glow.is_some() {
+            self.panel.gamma_multiply(self.card_alpha.min(0.34))
+        } else {
+            self.card_fill()
+        }
+    }
+
+    pub(crate) fn control_fill(&self, hover: f32) -> Color32 {
+        if self.glow.is_some() {
+            self.text
+                .gamma_multiply((0.095 + hover * 0.09) * self.glass_alpha)
+        } else {
+            self.glass(crate::widgets::mix(self.surface, self.surface_hover, hover))
+        }
+    }
+
+    pub(crate) fn layered_panels(&self) -> bool {
+        self.glow.is_some() || self.translucent()
+    }
+
+    pub(crate) fn highlight_radius(&self) -> CornerRadius {
+        CornerRadius::same(if self.glow.is_some() {
+            PANEL_RADIUS - CARD_INSET.left as u8
+        } else {
+            RADIUS
+        })
+    }
+
+    pub(crate) fn glow_strength(&self, colour: Color32, peak: f32) -> f32 {
+        for step in (1..=20).rev() {
+            let strength = step as f32 / 20.0;
+            let light = colour.gamma_multiply(peak * strength);
+            let background = Color32::from_rgb(
+                self.window.r().saturating_add(light.r()),
+                self.window.g().saturating_add(light.g()),
+                self.window.b().saturating_add(light.b()),
+            );
+            if ramp::contrast(background, self.dim) >= ramp::DIM_MIN_CONTRAST
+                && ramp::contrast(background, self.secondary) >= ramp::SECONDARY_MIN_CONTRAST
+            {
+                return strength * self.gutter_alpha;
+            }
+        }
+        0.0
     }
 
     /// Whether anything shows through. What the blur asks before it bothers.
@@ -750,6 +799,40 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_highlights_follow_the_panel_inset() {
+        for (name, css) in custom::BUILTIN {
+            let palette = custom::parse(name, css).unwrap().palette();
+            if palette.glow.is_some() {
+                let radius = f32::from(palette.highlight_radius().nw);
+                assert_eq!(radius + CARD_INSET_X, f32::from(PANEL_RADIUS));
+                assert!(radius * 2.0 <= NAV_HEIGHT);
+            } else {
+                assert_eq!(palette.highlight_radius(), CornerRadius::same(RADIUS));
+            }
+        }
+    }
+
+    #[test]
+    fn afterglow_preserves_text_contrast_on_bright_covers() {
+        let palette = custom::parse("Afterglow", include_str!("../themes/Afterglow.css"))
+            .unwrap()
+            .palette();
+        let peak = 0.47;
+        assert_eq!(palette.glow_strength(palette.glow.unwrap(), peak), 1.0);
+        let yellow = Color32::from_rgb(210, 188, 5);
+        let strength = palette.glow_strength(yellow, peak);
+        assert!(strength > 0.0 && strength < 1.0);
+        let light = yellow.gamma_multiply(peak * strength);
+        let behind = Color32::from_rgb(
+            palette.window.r() + light.r(),
+            palette.window.g() + light.g(),
+            palette.window.b() + light.b(),
+        );
+        assert!(ramp::contrast(behind, palette.secondary) >= ramp::SECONDARY_MIN_CONTRAST);
+        assert!(ramp::contrast(behind, palette.dim) >= ramp::DIM_MIN_CONTRAST);
+    }
 
     /// `Opacity::OFF` must be an identity: the default build paints exactly the colours it
     /// painted before opacity existed, for every one of the 256 values a channel can hold —

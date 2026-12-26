@@ -774,7 +774,7 @@ fn rail_row_compact(
                 palette.glass_state(palette.surface_hover, t)
             };
             ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(theme::RADIUS), fill);
+                .rect_filled(rect, palette.highlight_radius(), fill);
         }
         let art_rect = Rect::from_center_size(
             rect.center(),
@@ -829,7 +829,7 @@ fn rail_row(
                 palette.glass_state(palette.surface_hover, t)
             };
             ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(theme::RADIUS), fill);
+                .rect_filled(rect, palette.highlight_radius(), fill);
         }
 
         let indent = (row.depth as f32 * 18.0).min((rect.width() - 128.0).max(0.0));

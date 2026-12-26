@@ -1,7 +1,7 @@
 # Themes
 
 Every colour theme in moosik is a `.css` file in the themes folder, including the ones the app
-ships with. The first time moosik starts, it writes its 23 themes there (Classic, Catppuccin,
+ships with. The first time moosik starts, it writes its 24 themes there (Afterglow, Classic, Catppuccin,
 Nord, Gruvbox, Tokyo Night, Dracula, Rosé Pine, Everforest and Solarized, each light and dark
 flavour as its own file, and Spotify). From then on the folder is all there is:
 
@@ -53,6 +53,8 @@ Colours can be written `#rgb`, `#rrggbb`, or `rgb(r, g, b)`.
 | `--text` | Body text | required |
 | `--accent` | Play buttons, selection, switches, links | required |
 | `--gutter` | The gap behind the cards | `--base`, darkened |
+| `--glow` | Soft light behind glass panels and controls. Adaptive header colour blends in the playing track’s cover colour. | Off |
+| `--switch-on` | Switch track when enabled | `--accent` |
 | `--popup` | Menus and popups | between `--gutter` and `--base` |
 | `--surface` | Chips, inputs, the search field | `--base` stepped toward `--text` |
 | `--surface-hover` | A hovered surface | `--surface` stepped toward `--text` |

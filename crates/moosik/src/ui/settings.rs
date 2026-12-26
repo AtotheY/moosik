@@ -547,7 +547,11 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             &p,
             "setting-adaptive-art-color",
             "Adaptive header colour",
-            "Tints album and playlist headers to match the cover.",
+            if p.glow.is_some() {
+                "Matches the background glow and page headers to the cover."
+            } else {
+                "Tints album and playlist headers to match the cover."
+            },
             &mut adaptive_art_color,
         );
     });

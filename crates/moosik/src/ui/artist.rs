@@ -972,7 +972,7 @@ fn you_liked(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter().rect_filled(
                 rect.expand2(egui::vec2(8.0, 6.0)),
-                egui::CornerRadius::same(crate::theme::RADIUS),
+                p.highlight_radius(),
                 p.glass(p.surface),
             );
         }
